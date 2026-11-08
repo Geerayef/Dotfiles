@@ -7,7 +7,7 @@ return {
       "<leader>f",
       function() require("conform").format({ async = true, lsp_fallback = true }) end,
       mode = "n",
-      desc = "[F]ormat current buffer",
+      desc = "[f]ormat current buffer",
     },
   },
   ---@module "conform"

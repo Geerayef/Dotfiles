@@ -54,28 +54,10 @@ return {
     },
   },
   -- { "nvimtools/hydra.nvim" },
+  { "nvim-tree/nvim-web-devicons", lazy = true },
   { "MunifTanjim/nui.nvim", lazy = true },
-  { "nvim-tree/nvim-web-devicons", lazy = true, opts = { variant = vim.o.background } },
   { "stevearc/quicker.nvim", ft = "qf", opts = { borders = { vert = "│" } } },
-  {
-    "shortcuts/no-neck-pain.nvim",
-    cmd = "NoNeckPain",
-    cond = vim.g.vscode == nil,
-    opts = {
-      width = math.ceil(vim.api.nvim_win_get_width(vim.api.nvim_get_current_win()) / 2.5),
-      integrations = {},
-      buffers = {
-        scratchPad = { enabled = true, pathToFile = "~/notes/inbox.org" },
-        bo = { filetype = "org" },
-      },
-    },
-  },
-  {
-    "lukas-reineke/virt-column.nvim",
-    event = "VeryLazy",
-    cond = vim.g.vscode == nil,
-    opts = { char = "│" },
-  },
+  { "lukas-reineke/virt-column.nvim", event = "VeryLazy", opts = { char = "│" } },
   {
     "lukas-reineke/indent-blankline.nvim",
     main = "ibl",
