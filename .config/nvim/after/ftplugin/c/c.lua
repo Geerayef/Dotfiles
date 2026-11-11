@@ -4,12 +4,13 @@ vim.opt.shiftwidth = 2
 
 -- LSP
 
+local notify = GRIM.notify.notify
 if vim.fn.executable("clangd") == 1 then
-  GRIM.func.notify("INFO", "[LSP] C|C++: Clangd.")
+  notify("INFO", "[LSP] C|C++: Clangd.")
   vim.lsp.enable("clangd", true)
 elseif vim.fn.executable("ccls") == 1 then
-  GRIM.func.notify("INFO", "[LSP] C|C++: CCLS.")
+  notify("INFO", "[LSP] C|C++: CCLS.")
   vim.lsp.enable("ccls", true)
 else
-  GRIM.func.notify("INFO", "C/C++ LSP not found.")
+  notify("INFO", "C/C++ LSP not found.")
 end

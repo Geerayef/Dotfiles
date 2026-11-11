@@ -6,6 +6,7 @@ return {
   settings = {
     gopls = {
       usePlaceholders = true,
+      staticcheck = true,
       analyses = {
         unreachable = true,
         appendclipped = true,

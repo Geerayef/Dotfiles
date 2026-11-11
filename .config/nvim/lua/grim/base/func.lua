@@ -41,6 +41,27 @@ function F.immutable(t)
   return setmetatable(copy, MT)
 end
 
+---Immutable (in-place) guard for a FRESH table the caller relinquishes (ownership transfer):
+---same guarantee as `immutable` without the copy. Never pass a shared/aliased table.
+---@generic T: table
+---@param t T
+---@return T
+function F.freeze(t) return setmetatable(t, MT) end
+
+---Nominal brand (an abstract type's private tag): `seal` freezes a FRESH table (as `freeze`)
+---and tags it; `is` recognises exactly the sealed tables in O(1). The tag is the
+---metatable's `__metatable`, so `getmetatable` yields it and no other table carries it.
+---Create one brand per algebraic data type, inside its implementing module only.
+---@return fun(t: table): table # Seal
+---@return fun(x: any): boolean # Is
+function F.brand()
+  local tag = {}
+  local mt = { __newindex = MT.__newindex, __metatable = tag }
+  return function(t) return setmetatable(t, mt) end, function(x)
+    return type(x) == "table" and getmetatable(x) == tag
+  end
+end
+
 --- Combinators ------------------------------------------------------------------------------------
 
 ---@generic A
@@ -247,22 +268,36 @@ function F.fix(f)
   return g
 end
 
----Memoise a one-argument function by argument identity (once per distinct arg).
+---Unique sentinels boxing the values a table cannot hold: `nil` (key or value) and NaN (key).
+local NIL, NAN = setmetatable({}, MT), setmetatable({}, MT)
+
+---@param x any
+---@return any
+local function box(x)
+  if x == nil then return NIL end
+  if x ~= x then return NAN end
+  return x
+end
+
+---@param x any
+---@return any
+local function unbox(x)
+  if x == NIL then return nil end
+  if x == NAN then return 0 / 0 end
+  return x
+end
+
+---Memoise a one-argument function by argument identity (`f` runs once per distinct arg,
+---`nil` and NaN included). A `nil` result is cached as well. Only the first result is kept.
 ---@generic A, B
 ---@param f fun(a: A): B
 ---@return fun(a: A): B
 function F.memoize(f)
   local cache = {}
   return function(x)
-    local k = x == nil and {} or x
-    local hit = cache[k]
-    if hit == nil then
-      local r = f(x)
-      hit = r == nil and {} or r
-      cache[k] = hit
-    end
-    if hit == {} then return nil end
-    return hit
+    local k = box(x)
+    if cache[k] == nil then cache[k] = box(f(x)) end
+    return unbox(cache[k])
   end
 end
 

@@ -21,8 +21,14 @@ local Maybe = {}
 local F = require("grim.base.func")
 local Seq = require("grim.base.seq")
 
+---Private brand: only this module constructs (and thus recognises) `Maybe` values.
+local seal, is_maybe = F.brand()
+
 ---@type Nothing
-local NOTHING = F.immutable({ pjust = false })
+local NOTHING = seal({ pjust = false })
+
+---Shared immutable empty list (safe to share: writes raise).
+local EMPTY = F.freeze({})
 
 -- Constructors ------------------------------------------------------------------------------------
 
@@ -32,7 +38,7 @@ local NOTHING = F.immutable({ pjust = false })
 ---@return Just<A>
 function Maybe.just(a)
   assert(a ~= nil, "Maybe.just: payload must not be nil")
-  return F.immutable({ pjust = true, value = a })
+  return seal({ pjust = true, value = a })
 end
 
 ---Construct a `Nothing` value (polymorphic: usable as Maybe of any type).
@@ -74,6 +80,11 @@ function Maybe.find(p, xs)
 end
 
 -- Predicates --------------------------------------------------------------------------------------
+
+---Whether `x` is a `Maybe` (constructed by this module); total over any value.
+---@param x any
+---@return boolean
+function Maybe.is_maybe(x) return is_maybe(x) end
 
 ---Whether the value is a `Just`.
 ---@generic A
@@ -143,23 +154,21 @@ function Maybe.from_maybe(default, m)
   return default
 end
 
----Fallback to `f()` on `Nothing` (returns a `Just`).
+---Lazy `from_maybe`: lower to the `Just`'s value, else `f()` (evaluated only on `Nothing`).
+---`from_maybe_lazy(f, m)` == `fold(f, id, m)`.
 ---@generic A
----@param f fun(): Maybe<A>
+---@param f fun(): A
 ---@param m Maybe<A>
----@return Maybe<A>
-function Maybe.from_maybe_lazy(f, m)
-  if Maybe.is_just(m) then return m end
-  return Maybe.just(f())
-end
+---@return A
+function Maybe.from_maybe_lazy(f, m) return Maybe.fold(f, F.id, m) end
 
 ---Zero-or-one element list.
 ---@generic A
 ---@param m Maybe<A>
 ---@return A[]
 function Maybe.to_list(m)
-  if Maybe.is_just(m) then return F.immutable({ m.value }) end
-  return F.immutable({})
+  if Maybe.is_just(m) then return F.freeze({ m.value }) end
+  return EMPTY
 end
 
 -- Functor/Applicative/Monad -----------------------------------------------------------------------
@@ -343,8 +352,9 @@ function Maybe.traverse(f, xs)
     end
     return Maybe.nothing(), true
   end, {}, xs)
-  if Maybe.is_nothing(r) then return Maybe.nothing() end
-  return Maybe.just(F.immutable(r))
+  -- `r` is either the accumulator (a plain list) or the short-circuiting `Nothing`.
+  if Maybe.is_maybe(r) then return r end
+  return Maybe.just(F.freeze(r))
 end
 
 ---All `Just` -> `Just` of values; any `Nothing` -> `Nothing`.
@@ -358,7 +368,14 @@ function Maybe.sequence(ms) return Maybe.traverse(F.id, ms) end
 ---@param f fun(a: A): Maybe<B>
 ---@param xs A[]
 ---@return B[]
-function Maybe.map_maybes(f, xs) return Seq.flat_map(F.compose(Maybe.to_list, f), xs) end
+---Single fused pass (≡ `flat_map(compose(to_list, f))`, without the per-element lists).
+function Maybe.map_maybes(f, xs)
+  return Seq.foldl(function(out, x)
+    local m = f(x)
+    if Maybe.is_just(m) then out[#out + 1] = m.value end
+    return out
+  end, {}, xs)
+end
 
 ---Values of all `Just`s.
 ---@generic A

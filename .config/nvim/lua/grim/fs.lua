@@ -1,4 +1,7 @@
 ---GRIM.fs provides file system interoperation utilities.
+
+local F = require("grim.base.func")
+
 ---@class GRIM.fs
 local fs = {}
 
@@ -76,4 +79,5 @@ function fs.file_large_p(buf)
   return ok and stat ~= nil and stat.size > size_threshold
 end
 
-return fs
+---@type GRIM.fs
+return F.immutable(fs)

@@ -19,19 +19,22 @@ local F = require("grim.base.func")
 local Maybe = require("grim.base.monad.maybe")
 local Seq = require("grim.base.seq")
 
+---Private brand: only this module constructs (and thus recognises) `Either` values.
+local seal, is_either = F.brand()
+
 -- Constructors ------------------------------------------------------------------------------------
 
 ---Construct a `Left` value.
 ---@generic L
 ---@param l L
 ---@return Left<L>
-function Either.left(l) return F.immutable({ pright = false, value = l }) end
+function Either.left(l) return seal({ pright = false, value = l }) end
 
 ---Construct a `Right` value.
 ---@generic R
 ---@param r R
 ---@return Right<R>
-function Either.right(r) return F.immutable({ pright = true, value = r }) end
+function Either.right(r) return seal({ pright = true, value = r }) end
 
 ---Lift a `Maybe` into an `Either`, mapping `Nothing` to `Left<L>`.
 ---@generic L, A
@@ -42,13 +45,13 @@ function Either.of_maybe(l, m)
   return Maybe.fold(function() return Either.left(l) end, Either.right, m)
 end
 
----`nil` => `Left(l)`, else `Right(a)`.
+---`nil` / `vim.NIL` => `Left(l)`, else `Right(a)` (absence as `Maybe.of_nil`).
 ---@generic L, A
 ---@param l L
 ---@param a A | nil
 ---@return Either<L, A>
 function Either.of_nil(l, a)
-  if a == nil then return Either.left(l) end
+  if a == nil or a == vim.NIL then return Either.left(l) end
   return Either.right(a)
 end
 
@@ -65,14 +68,14 @@ end
 
 ---Impure edge: protected-call site. Run `f(...)`; on error: `handler(err)`
 ---becomes `Left`. Only `f`'s first return value is kept.
+---Allocation-free call: LuaJIT's `xpcall` forwards `...` to `f` (no closure, no arg table).
 ---@generic L, A
 ---@param handler fun(err: any): L
 ---@param f fun(...: any): A
 ---@param ... any
 ---@return Either<L, A>
 function Either.try_with(handler, f, ...)
-  local n, args = select("#", ...), { ... }
-  local ok, res = xpcall(function() return f(unpack(args, 1, n)) end, handler)
+  local ok, res = xpcall(f, handler, ...)
   if ok then return Either.right(res) end
   return Either.left(res)
 end
@@ -101,6 +104,11 @@ function Either.capture_with(handler, f)
 end
 
 -- Predicates --------------------------------------------------------------------------------------
+
+---Whether `x` is an `Either` (constructed by this module); total over any value.
+---@param x any
+---@return boolean
+function Either.is_either(x) return is_either(x) end
 
 ---Whether the value is a `Left`.
 ---@generic L, R
@@ -445,7 +453,7 @@ end
 local function _pick_from(right, es, i, n, out, j)
   if i > n then return out end
   local e = es[i]
-  if right and Either.is_right(e) then
+  if Either.is_right(e) == right then
     out[j] = e.value
     j = j + 1
   end
@@ -491,7 +499,8 @@ function Either.traverse(f, xs)
     out[i] = e.value
     return out
   end, {}, xs)
-  if Either.is_left(r) then return r end -- `out` has only integer keys: no `tag`
+  -- `r` is either the accumulator (a plain list) or the short-circuiting `Left`.
+  if Either.is_either(r) then return r end
   return Either.right(r)
 end
 

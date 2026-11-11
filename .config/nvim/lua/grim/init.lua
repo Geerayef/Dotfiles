@@ -1,5 +1,6 @@
 ---@class GRIM
 ---@field static   GRIM.static
+---@field async    GRIM.async
 ---@field base     GRIM.base
 ---@field fs       GRIM.fs
 ---@field git      GRIM.git

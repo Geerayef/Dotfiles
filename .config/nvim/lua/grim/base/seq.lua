@@ -109,6 +109,18 @@ function Seq.map(f, xs)
   end, {}, xs)
 end
 
+---Index-aware map. Haskell: `imap`. `f` must not return nil.
+---@generic A, B
+---@param f fun(a: A, i: integer): B
+---@param xs A[]
+---@return B[]
+function Seq.imap(f, xs)
+  return Seq.fold_while(function(out, a, i)
+    out[i] = f(a, i)
+    return out
+  end, {}, xs)
+end
+
 ---List-monad bind (Haskell `concatMap`/`>>=`): the nondeterminism primitive.
 ---@generic A, B
 ---@param f fun(a: A): B[]

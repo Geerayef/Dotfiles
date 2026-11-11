@@ -1,6 +1,4 @@
------------------------------------------------
--- LSP progress — functional / functional-logic core
------------------------------------------------
+-- ~ LSP progress —--------------------------------------------------------------------------- ~ ---
 --
 -- Architecture (Elm/TEA): a pure-by-contract transition
 --   update : (World, Msg, Env) -> Either<ErrorEnv, World>
@@ -8,6 +6,11 @@
 -- FIFO and never re-entrant, so the event loop *is* the queue: no queue, no flag.
 -- The single mutable cell `W` is rebound in exactly one expression (`dispatch`) — the
 -- moral equivalent of an `IORef` at Haskell's `main` edge.
+--
+-- Every operation is a `Step` (a Kleisli arrow `World -> Either<ErrorEnv, World>`);
+-- transitions are `pipeline`s of steps. An expected failure (textlock) is an ordinary
+-- `Left` that short-circuits its pipeline and is `absorb`ed at the operation boundary,
+-- restoring the world the operation started from.
 --
 -- Time is data: delayed work (`settle`, retries) is a `Msg` posted for later and guarded
 -- by a per-stream generation counter `gen`. No libuv timers: nothing to leak, stop, or
@@ -47,6 +50,7 @@ local notify = GRIM.notify.notify
 ---a window implies a buffer and a stack slot; `idle` owns nothing.
 ---@class Idle
 ---@field tag "idle"
+---@field bufnr nil
 
 ---@class Ready
 ---@field tag "ready"
@@ -59,7 +63,6 @@ local notify = GRIM.notify.notify
 ---@field pos integer # Stack slot from the bottom, 1-based; slots form 1..k.
 
 ---@alias Phase Idle | Ready | Showing
----@alias PhaseTag "idle" | "ready" | "showing"
 
 ---Immutable per-stream record (one per `(client_id, token)` work-done stream).
 ---@class ProgressState
@@ -78,11 +81,17 @@ local notify = GRIM.notify.notify
 ---@field message Maybe<string>?
 ---@field phase Phase?
 
+---How `render` brings a stream's float into the current tabpage.
+---@alias ProgressAction "reopen" | "reposition" | "open"
+
 ---@alias StatesMap table<string, ProgressState>
 
 ---Immutable snapshot; replaced wholesale. The stack size is derived (`stack_size`).
 ---@class World
 ---@field states StatesMap
+
+---A Kleisli arrow over `World`: the unit of composition of the core.
+---@alias Step fun(w: World): Either<ErrorEnv, World>
 
 ---LSP work-done value as seen by `LspProgress` (runtime grafts `title` onto report/end).
 ---@class WorkDoneProgressValue
@@ -91,8 +100,6 @@ local notify = GRIM.notify.notify
 ---@field message string?
 ---@field percentage integer?
 ---@field cancellable boolean?
-
----@alias ProgressAction "reopen" | "reposition" | "open"
 
 ---@class MsgProgress
 ---@field kind "progress"
@@ -121,15 +128,16 @@ local notify = GRIM.notify.notify
 ---@alias MSG MsgProgress | MsgDetach | MsgResize | MsgTabEnter | MsgSettle | MsgPurge
 ---@alias MsgKind "progress" | "detach" | "resize" | "tab_enter" | "settle" | "purge"
 
----The only impure surface (injected). Effects return `Either<ErrorEnv, _>`; queries
----are plain reads; `post`/`post_later`/`report` close the loop back into `dispatch`.
+---The only impure surface (injected). Effects return `Either<ErrorEnv, _>` (unit effects
+---yield `true`, so every `Right` is non-nil); queries are plain reads;
+---`post`/`post_later`/`report` close the loop back into `dispatch`.
 ---@class Env
 ---@field open_win fun(bufnr: integer, enter: boolean, config: vim.api.keyset.win_config): Either<ErrorEnv, integer>
----@field close_win fun(winid: integer): Either<ErrorEnv, nil>
----@field set_config fun(winid: integer, config: vim.api.keyset.win_config): Either<ErrorEnv, nil>
----@field set_lines fun(bufnr: integer, lines: string[]): Either<ErrorEnv, nil>
+---@field close_win fun(winid: integer): Either<ErrorEnv, true>
+---@field set_config fun(winid: integer, config: vim.api.keyset.win_config): Either<ErrorEnv, true>
+---@field set_lines fun(bufnr: integer, lines: string[]): Either<ErrorEnv, true>
 ---@field create_buf fun(): Either<ErrorEnv, integer>
----@field delete_buf fun(bufnr: integer): Either<ErrorEnv, nil>
+---@field delete_buf fun(bufnr: integer): Either<ErrorEnv, true>
 ---@field win_get_tabpage fun(winid: integer): Either<ErrorEnv, integer>
 ---@field strdisplaywidth fun(s: string): Either<ErrorEnv, integer>
 ---@field get_client_by_id fun(id: integer): Maybe<vim.lsp.Client>
@@ -167,8 +175,6 @@ local EXPECTED_ERRORS = F.immutable({
   "E565: Not allowed to change",
 })
 
----@type PhaseTag[]
-local PHASE_TAGS = F.immutable({ "idle", "ready", "showing" })
 ---@type ProgressAction[]
 local RENDER_ACTIONS = F.immutable({ "reopen", "reposition", "open" })
 ---@type MsgKind[]
@@ -181,14 +187,27 @@ local MSG_RESIZE = F.immutable({ kind = "resize" })
 ---@type MsgTabEnter
 local MSG_TAB_ENTER = F.immutable({ kind = "tab_enter" })
 
+--- Utility ----------------------------------------------------------------------------------------
+
+---Adapt `f` to a `Match.total` case by dropping the discriminant.
+---@param f fun(...: any): any
+---@return fun(tag: any, ...: any): any
+local function untag(f)
+  return function(_, ...) return f(...) end
+end
+
+---Join the present segments with `sep` (absent segments vanish, separators included).
+---@param sep string
+---@param segments Maybe<string>[]
+---@return string
+local function join(sep, segments) return table.concat(Maybe.cat_maybes(segments), sep) end
+
 --- Errors -----------------------------------------------------------------------------------------
 ---Classification (edge) and recovery combinators (core)
 
 ---@param message string
 ---@return boolean
-local function is_expected(message)
-  return Seq.any(function(e) return string.find(message, e) ~= nil end, EXPECTED_ERRORS)
-end
+local function is_expected(message) return Seq.any(F.partial(string.find, message), EXPECTED_ERRORS) end
 
 ---`xpcall` handler: raw error -> `ErrorEnv`. Unexpected errors keep their traceback.
 ---@param err any
@@ -209,73 +228,90 @@ local function fault(message)
   return Either.left(F.immutable({ expected = false, message = "GRIM.progress: " .. message }))
 end
 
----Value-producing effect: expected error -> `Right(Nothing)` (skipped), else unchanged.
----Replaces `swallow` for `open_win` / `strdisplaywidth`.
----@generic A
----@param e Either<ErrorEnv, A>
----@return Either<ErrorEnv, Maybe<A>>
-local function recover(e)
-  return Either.or_else(function(err)
-    if err.expected then return Either.right(Maybe.nothing()) end
-    return Either.left(err)
-  end, Either.map(Maybe.of_nil, e))
+---@param err ErrorEnv
+---@return boolean
+local function expected(err) return err.expected end
+
+---Recovery: a failure of `step` satisfying `keep` runs `effect` and restores the world the
+---step started from; any other failure propagates.
+---@param keep fun(err: ErrorEnv): boolean
+---@param effect fun(err: ErrorEnv)
+---@param step Step
+---@return Step
+local function rescue(keep, effect, step)
+  return function(w)
+    return Either.or_else(
+      function(err)
+        return Either.map(F.const(w), Either.tap(effect, Either.of_pred(keep, err, err)))
+      end,
+      step(w)
+    )
+  end
 end
 
----Unit effect: `Right(true)` = performed, `Right(false)` = skipped (expected error).
----Replaces `swallow`/`swallow_err` for `set_config` / `set_lines` / `close_win`.
----@param e Either<ErrorEnv, any>
----@return Either<ErrorEnv, boolean>
-local function attempt(e)
-  return Either.or_else(function(err)
-    if err.expected then return Either.right(false) end
-    return Either.left(err)
-  end, Either.map(F.const(true), e))
-end
+---Operation boundary: an expected failure skips the operation (world unchanged).
+---@param step Step
+---@return Step
+local function absorb(step) return rescue(expected, F.const(nil), step) end
 
----Continue with a recovered value, or stop with `world` unchanged if it was skipped.
----@generic A
----@param world World
----@param f fun(a: A): Either<ErrorEnv, World>
----@param e Either<ErrorEnv, Maybe<A>>
----@return Either<ErrorEnv, World>
-local function proceed(world, f, e)
-  return Either.bind(function(m)
-    return Maybe.fold(function() return Either.right(world) end, f, m)
-  end, e)
-end
-
----Discard an effect's result, keeping `world`.
----@param world World
----@param e Either<ErrorEnv, any>
----@return Either<ErrorEnv, World>
-local function after(world, e) return Either.map(F.const(world), e) end
-
----Release policy: an expected failure re-posts `retry` later and keeps `world`
----(the state still owns its resources); an unexpected one propagates.
----@param world World
+---Release policy: an expected failure re-posts `retry` later and keeps the world (the state
+---still owns its resources); an unexpected one propagates.
 ---@param retry MSG
 ---@param env Env
----@param e Either<ErrorEnv, World>
----@return Either<ErrorEnv, World>
-local function retrying(world, retry, env, e)
-  return Either.or_else(function(err)
-    if not err.expected then return Either.left(err) end
-    env.post_later(retry, CONFIG.retry_interval_ms)
-    return Either.right(world)
-  end, e)
+---@param step Step
+---@return Step
+local function retrying(retry, env, step)
+  return rescue(expected, function() env.post_later(retry, CONFIG.retry_interval_ms) end, step)
 end
 
----Commit `world` even though the follow-up `e` failed: the error is reported and the
----resources already recorded in `world` stay tracked (no leak).
----@param world World
+---Commit the world even though `step` failed: the error is reported and the resources
+---already recorded in the world stay tracked (no leak).
 ---@param env Env
----@param e Either<ErrorEnv, World>
----@return Either<ErrorEnv, World>
-local function salvage(world, env, e)
-  return Either.or_else(function(err)
-    env.report(err)
-    return Either.right(world)
-  end, e)
+---@param step Step
+---@return Step
+local function salvage(env, step) return rescue(F.const(true), env.report, step) end
+
+--- Steps (Kleisli combinators) --------------------------------------------------------------------
+
+---Left-to-right Kleisli composition (`>=>`); halts at the first `Left`. `pipeline()` == `return`.
+---@param ... Step
+---@return Step
+local function pipeline(...)
+  local steps = { ... }
+  return function(w) return Either.fold(F.flip(F.apply), w, steps) end
+end
+
+---Focus a step on stream `key`: `f(w, s)` runs with the stream's state; `absent(w, key)`
+---decides the outcome when there is none.
+---@param absent fun(w: World, key: string): Either<ErrorEnv, World>
+---@return fun(key: string, f: fun(w: World, s: ProgressState): Either<ErrorEnv, World>): Step
+local function focus(absent)
+  return function(key, f)
+    return function(w)
+      return Maybe.fold(
+        function() return absent(w, key) end,
+        F.partial(f, w),
+        Maybe.of_nil(w.states[key])
+      )
+    end
+  end
+end
+
+---Internal step: the state MUST exist; absence is a reported fault.
+local at = focus(function(_, key) return fault(string.format("no state for key %s", key)) end)
+
+---Entry point for delayed messages: the state MAY be gone (purged); absence is a no-op.
+local at_opt = focus(Either.right)
+
+---Run `step` only when the focused state satisfies `pred`.
+---@param pred fun(s: ProgressState): boolean
+---@param step Step
+---@return fun(w: World, s: ProgressState): Either<ErrorEnv, World>
+local function guard(pred, step)
+  return function(w, s)
+    if pred(s) then return step(w) end
+    return Either.right(w)
+  end
 end
 
 --- Records (pure) ---------------------------------------------------------------------------------
@@ -325,49 +361,53 @@ local function update_state(world, key, s) return world_of(Map.merge(world.state
 ---@return World
 local function remove_state(world, key) return world_of(Map.omit({ key }, world.states)) end
 
----Internal step: the state MUST exist; absence is a reported fault.
----@param world World
+---Lift a pure state edit to a step.
 ---@param key string
----@param f fun(s: ProgressState): Either<ErrorEnv, World>
----@return Either<ErrorEnv, World>
-local function with_state(world, key, f)
-  return Maybe.fold(
-    function() return fault("no state for key " .. key) end,
-    f,
-    Maybe.of_nil(world.states[key])
-  )
+---@param f fun(s: ProgressState): ProgressState
+---@return Step
+local function modify(key, f)
+  return at(key, function(w, s) return Either.right(update_state(w, key, f(s))) end)
 end
 
----Entry point for delayed messages: the state MAY be gone (purged); absence is a no-op.
----@param world World
----@param key string
----@param f fun(s: ProgressState): Either<ErrorEnv, World>
----@return Either<ErrorEnv, World>
-local function when_state(world, key, f)
-  return Maybe.fold(function() return Either.right(world) end, f, Maybe.of_nil(world.states[key]))
+---Fold `step_of(k)` over the keys whose state satisfies `pred` (selected up front, in sorted
+---key order: deterministic).
+---@param pred fun(s: ProgressState): boolean
+---@param step_of fun(key: string): Step
+---@return Step
+local function each(pred, step_of)
+  return function(w)
+    return Either.fold(
+      function(acc, k) return step_of(k)(acc) end,
+      w,
+      Seq.filter(function(k) return pred(w.states[k]) end, Map.keys(w.states))
+    )
+  end
 end
 
----@type fun(tag: PhaseTag, phase: Phase): Maybe<Showing>
-local showing_of_tag = Match.total(PHASE_TAGS, {
-  idle = function() return Maybe.nothing() end,
-  ready = function() return Maybe.nothing() end,
-  showing = function(_, p) return Maybe.just(p) end,
-})
+--- Projections (pure) -----------------------------------------------------------------------------
+
+---@param phase Phase
+---@return boolean
+local function is_showing(phase) return phase.tag == "showing" end
+
+---@param s ProgressState
+---@return boolean
+local function slotted(s) return is_showing(s.phase) end
+
+---@param s ProgressState
+---@return boolean
+local function is_done(s) return s.is_done end
 
 ---@param phase Phase
 ---@return Maybe<Showing>
-local function showing_of(phase) return showing_of_tag(phase.tag, phase) end
+local function showing_of(phase)
+  return Maybe.of_pred(is_showing, phase) --[[@as Maybe<Showing>]]
+end
 
----@type fun(tag: PhaseTag, phase: Phase): Maybe<integer>
-local bufnr_of_tag = Match.total(PHASE_TAGS, {
-  idle = function() return Maybe.nothing() end,
-  ready = function(_, p) return Maybe.just(p.bufnr) end,
-  showing = function(_, p) return Maybe.just(p.bufnr) end,
-})
-
+---Only `Ready` and `Showing` own a buffer.
 ---@param phase Phase
 ---@return Maybe<integer>
-local function bufnr_of(phase) return bufnr_of_tag(phase.tag, phase) end
+local function bufnr_of(phase) return Maybe.of_nil(phase.bufnr) end
 
 ---@param phase Phase
 ---@return Maybe<integer>
@@ -383,15 +423,10 @@ local function live(s, env)
   return Maybe.filter(function(p) return env.win_is_valid(p.winid) end, showing_of(s.phase))
 end
 
----Number of reserved stack slots (derived; replaces the old `stack_size` field).
+---Number of reserved stack slots (derived).
 ---@param world World
 ---@return integer
-local function stack_size(world)
-  return Map.fold_with_key(function(n, s)
-    if Maybe.is_just(showing_of(s.phase)) then return n + 1 end
-    return n
-  end, 0, world.states)
-end
+local function stack_size(world) return #Seq.filter(slotted, Map.values(world.states)) end
 
 ---After the slot `closed_pos` is freed, shift every later slot down by one.
 ---@param states StatesMap
@@ -399,35 +434,35 @@ end
 ---@return StatesMap
 local function reflow(states, closed_pos)
   return Map.map_values(function(s)
-    return Maybe.from_maybe(
+    return Maybe.maybe(
       s,
-      Maybe.map(
-        function(p) return with(s, { phase = showing(p.bufnr, p.winid, p.pos - 1) }) end,
-        Maybe.filter(function(p) return p.pos > closed_pos end, showing_of(s.phase))
-      )
+      function(p) return with(s, { phase = showing(p.bufnr, p.winid, p.pos - 1) }) end,
+      Maybe.filter(function(p) return p.pos > closed_pos end, showing_of(s.phase))
     )
   end, states)
 end
 
 --- Presentation (pure) ----------------------------------------------------------------------------
 
----Composite `(client_id, token)` key; `Nothing` for an absent or table token.
+---Composite `client_id[:token]` key; a table token is dropped.
 ---@param client_id integer
 ---@param token lsp.ProgressToken?
----@return Maybe<string>
+---@return string
 local function key_of(client_id, token)
-  return Maybe.map(
-    function(t) return client_id .. ":" .. tostring(t) end,
-    Maybe.filter(function(t) return type(t) ~= "table" end, Maybe.of_nil(token))
-  )
+  return join(":", {
+    Maybe.just(tostring(client_id)),
+    Maybe.map(
+      tostring,
+      Maybe.filter(function(t) return type(t) ~= "table" end, Maybe.of_nil(token))
+    ),
+  })
 end
 
 ---Next spinner index (wrapping) and its frame.
 ---@param idx integer
 ---@return integer, string
 local function advance(idx)
-  local n = #ICONS.spinner * CONFIG.spinner_frame_repeats
-  local next_idx = idx % n + 1
+  local next_idx = idx % (#ICONS.spinner * CONFIG.spinner_frame_repeats) + 1
   return next_idx, ICONS.spinner[math.ceil(next_idx / CONFIG.spinner_frame_repeats)]
 end
 
@@ -436,19 +471,16 @@ end
 ---@param value WorkDoneProgressValue
 ---@return string
 local function base(client, value)
-  return "["
-    .. client.name
-    .. "]"
-    .. Maybe.from_maybe(
-      "",
-      Maybe.map(function(t) return " " .. t .. ":" end, Maybe.of_nil(value.title))
-    )
+  return join(" ", {
+    Maybe.just(string.format("[%s]", client.name)),
+    Maybe.map(F.partial(string.format, "%s:"), Maybe.of_nil(value.title)),
+  })
 end
 
 ---`✓ [client] [title]: DONE!`
 ---@param b string
 ---@return string
-local function done(b) return ICONS.done .. " " .. b .. " DONE!" end
+local function done(b) return table.concat({ ICONS.done, b, "DONE!" }, " ") end
 
 ---`⣾ [client] [title]: [message] (NN%)`
 ---@param b string
@@ -456,16 +488,12 @@ local function done(b) return ICONS.done .. " " .. b .. " DONE!" end
 ---@param frame string
 ---@return string
 local function progress(b, value, frame)
-  return frame
-    .. " "
-    .. b
-    .. table.concat(Maybe.cat_maybes({
-      Maybe.map(function(m) return " " .. m end, Maybe.of_nil(value.message)),
-      Maybe.map(
-        function(p) return string.format(" (%3d%%)", p) end,
-        Maybe.of_nil(value.percentage)
-      ),
-    }))
+  return join(" ", {
+    Maybe.just(frame),
+    Maybe.just(b),
+    Maybe.of_nil(value.message),
+    Maybe.map(F.partial(string.format, "(%3d%%)"), Maybe.of_nil(value.percentage)),
+  })
 end
 
 ---Fold one LSP value into the state: `end` marks done (spinner frozen); otherwise the
@@ -494,8 +522,7 @@ local function message_text(s) return Maybe.from_maybe("", s.message) end
 ---@param border Maybe<string>
 ---@return integer
 local function row(pos, lines, cmdheight, border)
-  local offset = Maybe.from_maybe(1, Maybe.map(F.const(3), border))
-  return lines - cmdheight - 1 - pos * offset
+  return lines - cmdheight - 1 - pos * Maybe.maybe(1, F.const(3), border)
 end
 
 ---Float config for slot `pos`. `width` is clamped to >= 1 (`nvim_open_win` rejects 0).
@@ -522,91 +549,98 @@ end
 
 --- Effects: acquire / show ------------------------------------------------------------------------
 
----@type fun(tag: PhaseTag, s: ProgressState, env: Env): Either<ErrorEnv, ProgressState>
-local allocate_tag = Match.total(PHASE_TAGS, {
-  idle = function(_, s, env)
-    return Either.map(
-      function(bufnr) return with(s, { phase = ready(bufnr) }) end,
-      env.create_buf()
-    )
-  end,
-  ready = function(_, s) return Either.right(s) end,
-  showing = function(_, s) return Either.right(s) end,
-})
-
 ---Ensure the stream exists and owns a buffer. Atomic: one allocation, recorded in the
----returned `World` (later failures are `salvage`d, so the buffer is never orphaned).
----@param world World
+---resulting `World` (later failures are `salvage`d, so the buffer is never orphaned).
 ---@param key string
 ---@param client_id integer
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function ensure(world, key, client_id, env)
-  local s = Maybe.from_maybe(initial(client_id), Maybe.of_nil(world.states[key]))
-  return Either.map(
-    function(s2) return update_state(world, key, s2) end,
-    allocate_tag(s.phase.tag, s, env)
-  )
+---@return Step
+local function ensure(key, client_id, env)
+  return function(w)
+    local s = Maybe.from_maybe_lazy(F.partial(initial, client_id), Maybe.of_nil(w.states[key]))
+    return Either.map(
+      F.partial(update_state, w, key),
+      Maybe.fold(function()
+        return Either.map(
+          function(bufnr) return with(s, { phase = ready(bufnr) }) end,
+          env.create_buf()
+        )
+      end, F.const(Either.right(s)), bufnr_of(s.phase))
+    )
+  end
 end
 
 ---Open a float: a `Showing` (closed externally) keeps its slot; a `Ready` takes the
----next one. Expected failures leave `world` unchanged (nothing half-allocated).
----@param world World
+---next one. Expected failures leave the world unchanged (nothing half-allocated).
 ---@param key string
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function open(world, key, env)
-  return with_state(world, key, function(s)
-    return Maybe.fold(function() return fault("open without a buffer: " .. key) end, function(bufnr)
-      local pos = Maybe.from_maybe(stack_size(world) + 1, pos_of(s.phase))
-      return proceed(world, function(width)
-        return proceed(
-          world,
+---@return Step
+local function open(key, env)
+  return absorb(at(key, function(w, s)
+    return Maybe.fold(
+      function() return fault(string.format("open without a buffer: %s", key)) end,
+      function(bufnr)
+        local pos = Maybe.from_maybe_lazy(function() return stack_size(w) + 1 end, pos_of(s.phase))
+        return Either.chain(
+          env.strdisplaywidth(message_text(s)),
+          function(width) return env.open_win(bufnr, false, config_of(pos, width, env)) end,
           function(winid)
             return Either.right(
-              update_state(world, key, with(s, { phase = showing(bufnr, winid, pos) }))
+              update_state(w, key, with(s, { phase = showing(bufnr, winid, pos) }))
             )
-          end,
-          recover(env.open_win(bufnr, false, config_of(pos, width, env)))
+          end
         )
-      end, recover(env.strdisplaywidth(message_text(s))))
-    end, bufnr_of(s.phase))
-  end)
+      end,
+      bufnr_of(s.phase)
+    )
+  end))
 end
 
 ---Move a live float to its slot (layout or width change).
----@param world World
 ---@param key string
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function reposition(world, key, env)
-  return with_state(world, key, function(s)
-    return Maybe.fold(function() return Either.right(world) end, function(p)
-      return proceed(
-        world,
-        function(width)
-          return after(world, attempt(env.set_config(p.winid, config_of(p.pos, width, env))))
-        end,
-        recover(env.strdisplaywidth(message_text(s)))
+---@return Step
+local function reposition(key, env)
+  return absorb(at(key, function(w, s)
+    return Maybe.maybe(Either.right(w), function(p)
+      return Either.map(
+        F.const(w),
+        Either.chain(
+          env.strdisplaywidth(message_text(s)),
+          function(width) return env.set_config(p.winid, config_of(p.pos, width, env)) end
+        )
       )
     end, live(s, env))
-  end)
+  end))
 end
 
 ---Write the message into the stream's buffer (when both exist).
----@param world World
 ---@param key string
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function write(world, key, env)
-  return with_state(world, key, function(s)
+---@return Step
+local function write(key, env)
+  return absorb(at(key, function(w, s)
     return Maybe.from_maybe(
-      Either.right(world),
+      Either.right(w),
       Maybe.map2(
-        function(bufnr, msg) return after(world, attempt(env.set_lines(bufnr, { msg }))) end,
+        function(bufnr, msg) return Either.map(F.const(w), env.set_lines(bufnr, { msg })) end,
         bufnr_of(s.phase),
         s.message
       )
+    )
+  end))
+end
+
+---Close the live float (raw: the caller decides the failure policy).
+---@param key string
+---@param env Env
+---@return Step
+local function close_live(key, env)
+  return at(key, function(w, s)
+    return Maybe.maybe(
+      Either.right(w),
+      function(p) return Either.map(F.const(w), env.close_win(p.winid)) end,
+      live(s, env)
     )
   end)
 end
@@ -617,9 +651,8 @@ end
 ---@param env Env
 ---@return ProgressAction
 local function action(s, env)
-  return Maybe.fold(function() return "open" end, function(p)
-    local here = Either.either(
-      F.const(false),
+  return Maybe.maybe("open", function(p)
+    local here = Either.is_right_and(
       function(tp) return tp == env.current_tabpage() end,
       env.win_get_tabpage(p.winid)
     )
@@ -627,53 +660,40 @@ local function action(s, env)
   end, live(s, env))
 end
 
----@param world World
----@param key string
----@param env Env
----@return Either<ErrorEnv, World>
-local function open_and_write(world, key, env)
-  return Either.chain(open(world, key, env), function(w) return write(w, key, env) end)
-end
-
----@type fun(a: ProgressAction, world: World, key: string, env: Env): Either<ErrorEnv, World>
-local render_with = Match.total(RENDER_ACTIONS, {
+---Bring the float into the current tabpage, by action.
+---@type fun(a: ProgressAction, key: string, env: Env): Step
+local relocate = Match.total(RENDER_ACTIONS, {
+  open = untag(open),
+  reposition = untag(reposition),
   ---Close the float in the other tabpage, then reopen here in the same slot.
-  ---An expected close failure aborts (no second window).
-  reopen = function(_, world, key, env)
-    return with_state(world, key, function(s)
-      return Maybe.fold(function() return Either.right(world) end, function(p)
-        return Either.bind(function(closed)
-          if not closed then return Either.right(world) end
-          return open_and_write(world, key, env)
-        end, attempt(env.close_win(p.winid)))
-      end, live(s, env))
-    end)
-  end,
-  reposition = function(_, world, key, env)
-    return Either.chain(reposition(world, key, env), function(w) return write(w, key, env) end)
-  end,
-  open = function(_, world, key, env) return open_and_write(world, key, env) end,
+  ---An expected close failure aborts the reopen (no second window).
+  reopen = function(_, key, env) return absorb(pipeline(close_live(key, env), open(key, env))) end,
 })
 
----@param world World
+---Relocate the float, then write the message.
 ---@param key string
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function render(world, key, env)
-  return with_state(world, key, function(s) return render_with(action(s, env), world, key, env) end)
+---@return Step
+local function render(key, env)
+  return at(
+    key,
+    function(w, s) return pipeline(relocate(action(s, env), key, env), write(key, env))(w) end
+  )
 end
 
 ---Schedule the stay-then-close: bump `gen` (invalidating any pending settle) and post a
 ---`settle` for this generation.
----@param world World
 ---@param key string
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function arm(world, key, env)
-  return with_state(world, key, function(s)
-    local gen = s.gen + 1
-    env.post_later(F.immutable({ kind = "settle", key = key, gen = gen }), CONFIG.done_delay_ms)
-    return Either.right(update_state(world, key, with(s, { gen = gen })))
+---@return Step
+local function arm(key, env)
+  return at(key, function(w, s)
+    local armed = with(s, { gen = s.gen + 1 })
+    env.post_later(
+      F.immutable({ kind = "settle", key = key, gen = armed.gen }),
+      CONFIG.done_delay_ms
+    )
+    return Either.right(update_state(w, key, armed))
   end)
 end
 
@@ -683,169 +703,136 @@ end
 ---Idempotent: a retry after a partial success skips what is already gone.
 ---@param s ProgressState
 ---@param env Env
----@return Either<ErrorEnv, nil>
+---@return Either<ErrorEnv, true>
 local function dispose(s, env)
-  local close = Maybe.from_maybe(
-    Either.right(nil),
-    Maybe.map(function(p) return env.close_win(p.winid) end, live(s, env))
-  )
-  return Either.bind(
+  return Either.chain(
+    Maybe.maybe(Either.right(true), function(p) return env.close_win(p.winid) end, live(s, env)),
     function()
-      return Maybe.from_maybe(
-        Either.right(nil),
-        Maybe.map(env.delete_buf, Maybe.filter(env.buf_is_valid, bufnr_of(s.phase)))
+      return Maybe.maybe(
+        Either.right(true),
+        env.delete_buf,
+        Maybe.filter(env.buf_is_valid, bufnr_of(s.phase))
       )
-    end,
-    close
+    end
   )
 end
 
 ---After `dispose`: free the slot (reflow + reposition later floats) and reset the state
 ---to `idle`, keeping `gen` monotonic.
----@param world World
 ---@param key string
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function retire(world, key, env)
-  return with_state(world, key, function(s)
-    local reset = update_state(world, key, with(initial(s.client_id), { gen = s.gen }))
-    return Maybe.fold(function() return Either.right(reset) end, function(p)
-      local w1 = world_of(reflow(reset.states, p.pos))
-      return Either.fold(
-        function(w, k) return reposition(w, k, env) end,
-        w1,
-        Seq.filter(function(k)
-          return k ~= key
-            and Maybe.is_just_and(function(q) return q >= p.pos end, pos_of(w1.states[k].phase))
-        end, Map.keys(w1.states))
-      )
+---@return Step
+local function retire(key, env)
+  return at(key, function(w, s)
+    local reset = update_state(w, key, with(initial(s.client_id), { gen = s.gen }))
+    return Maybe.maybe(Either.right(reset), function(p)
+      return each(function(q)
+        return Maybe.is_just_and(function(pos) return pos >= p.pos end, pos_of(q.phase))
+      end, function(k) return reposition(k, env) end)(world_of(reflow(reset.states, p.pos)))
     end, showing_of(s.phase))
   end)
 end
 
+---Dispose and retire stream `msg.key`, then run `...`; expected failures retry `msg`.
+---@param msg MsgSettle | MsgPurge
+---@param env Env
+---@param ... Step
+---@return Step
+local function release(msg, env, ...)
+  return retrying(
+    msg,
+    env,
+    pipeline(
+      at(msg.key, function(w, s) return Either.map(F.const(w), dispose(s, env)) end),
+      retire(msg.key, env),
+      ...
+    )
+  )
+end
+
 --- Transitions ------------------------------------------------------------------------------------
---- (one per Msg kind)
+--- (one per Msg kind: `(msg, env) -> Step`)
 
 ---ensure -> fold message -> render (salvaged) -> arm if done.
----@param world World
 ---@param msg MsgProgress
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function on_progress(world, msg, env)
+---@return Step
+local function on_progress(msg, env)
   local data = msg.data
-  return Maybe.fold(function() return Either.right(world) end, function(client)
-    local key =
-      Maybe.from_maybe(tostring(data.client_id), key_of(data.client_id, data.params.token))
-    local value = data.params.value --[[@as WorkDoneProgressValue]]
-    return Either.chain(ensure(world, key, data.client_id, env), function(w)
-      return with_state(
-        w,
-        key,
-        function(s) return Either.right(update_state(w, key, message(s, client, value))) end
-      )
-    end, function(w) return salvage(w, env, render(w, key, env)) end, function(w)
-      if w.states[key].is_done then return arm(w, key, env) end
-      return Either.right(w)
-    end)
-  end, env.get_client_by_id(data.client_id))
+  local key = key_of(data.client_id, data.params.token)
+  local value = data.params.value --[[@as WorkDoneProgressValue]]
+  return function(w)
+    return Maybe.maybe(Either.right(w), function(client)
+      return pipeline(
+        ensure(key, data.client_id, env),
+        modify(key, function(s) return message(s, client, value) end),
+        salvage(env, render(key, env)),
+        at(key, guard(is_done, arm(key, env)))
+      )(w)
+    end, env.get_client_by_id(data.client_id))
+  end
 end
 
 ---Close a finished stream, unless it was re-armed (stale `gen`) or resumed.
----@param world World
 ---@param msg MsgSettle
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function settle(world, msg, env)
-  return when_state(world, msg.key, function(s)
-    if s.gen ~= msg.gen or not s.is_done then return Either.right(world) end
-    return retrying(
-      world,
-      msg,
-      env,
-      Either.chain(dispose(s, env), function() return retire(world, msg.key, env) end)
-    )
-  end)
+---@return Step
+local function on_settle(msg, env)
+  return at_opt(
+    msg.key,
+    guard(F.all_of(is_done, function(s) return s.gen == msg.gen end), release(msg, env))
+  )
 end
 
 ---Release a stream and forget it.
----@param world World
 ---@param msg MsgPurge
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function purge(world, msg, env)
-  return when_state(world, msg.key, function(s)
-    return retrying(
-      world,
-      msg,
-      env,
-      Either.chain(
-        dispose(s, env),
-        function() return retire(world, msg.key, env) end,
-        function(w) return Either.right(remove_state(w, msg.key)) end
-      )
-    )
-  end)
+---@return Step
+local function on_purge(msg, env)
+  local forget = release(msg, env, function(w) return Either.right(remove_state(w, msg.key)) end)
+  return at_opt(msg.key, function(w) return forget(w) end)
 end
 
 ---Purge a client once it is gone or has no attached buffers.
----@param world World
 ---@param msg MsgDetach
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function on_detach(world, msg, env)
+---@return Step
+local function on_detach(msg, env)
   local detached = Maybe.is_nothing_or(
     function(c) return next(c.attached_buffers) == nil end,
     env.get_client_by_id(msg.client_id)
   )
-  if not detached then return Either.right(world) end
-  return Either.fold(
-    function(w, k) return purge(w, F.immutable({ kind = "purge", key = k }), env) end,
-    world,
-    Seq.filter(
-      function(k) return world.states[k].client_id == msg.client_id end,
-      Map.keys(world.states)
-    )
+  if not detached then return Either.right end
+  return each(
+    function(s) return s.client_id == msg.client_id end,
+    function(k) return on_purge(F.immutable({ kind = "purge", key = k }), env) end
   )
 end
 
----Reposition every live float.
----@param world World
+---Reposition every live float (`reposition` skips the rest).
+---@param _ MsgResize
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function on_resize(world, env)
-  return Either.fold(
-    function(w, k) return reposition(w, k, env) end,
-    world,
-    Seq.filter(
-      function(k) return Maybe.is_just(live(world.states[k], env)) end,
-      Map.keys(world.states)
-    )
-  )
+---@return Step
+local function on_resize(_, env)
+  return each(F.const(true), function(k) return reposition(k, env) end)
 end
 
 ---Re-render every slotted stream in the entered tabpage.
----@param world World
+---@param _ MsgTabEnter
 ---@param env Env
----@return Either<ErrorEnv, World>
-local function on_tab_enter(world, env)
-  return Either.fold(
-    function(w, k) return render(w, k, env) end,
-    world,
-    Seq.filter(
-      function(k) return Maybe.is_just(showing_of(world.states[k].phase)) end,
-      Map.keys(world.states)
-    )
-  )
+---@return Step
+local function on_tab_enter(_, env)
+  return each(slotted, function(k) return render(k, env) end)
 end
 
----@type fun(kind: MsgKind, world: World, msg: MSG, env: Env): Either<ErrorEnv, World>
-local update_by_kind = Match.total(MSG_KINDS, {
-  progress = function(_, w, m, env) return on_progress(w, m, env) end,
-  detach = function(_, w, m, env) return on_detach(w, m, env) end,
-  resize = function(_, w, _, env) return on_resize(w, env) end,
-  tab_enter = function(_, w, _, env) return on_tab_enter(w, env) end,
-  settle = function(_, w, m, env) return settle(w, m, env) end,
-  purge = function(_, w, m, env) return purge(w, m, env) end,
+---@type fun(kind: MsgKind, msg: MSG, env: Env): Step
+local transition = Match.total(MSG_KINDS, {
+  progress = untag(on_progress),
+  detach = untag(on_detach),
+  resize = untag(on_resize),
+  tab_enter = untag(on_tab_enter),
+  settle = untag(on_settle),
+  purge = untag(on_purge),
 })
 
 ---The transition function. Total over `Msg`; testable with a fake `Env`.
@@ -853,7 +840,7 @@ local update_by_kind = Match.total(MSG_KINDS, {
 ---@param msg MSG
 ---@param env Env
 ---@return Either<ErrorEnv, World>
-local function update(world, msg, env) return update_by_kind(msg.kind, world, msg, env) end
+local function update(world, msg, env) return transition(msg.kind, msg, env)(world) end
 
 --- Edge -------------------------------------------------------------------------------------------
 --- The one mutable cell, the Env, and the exports
@@ -866,27 +853,36 @@ local W = world_of({})
 ---@type Env
 local ENV
 
----W_{n+1} = update(W_n, msg_n). A throw anywhere in `update` becomes a `Left`; a `Left`
----is reported and the previous snapshot is kept. Only ever invoked from the event loop
----(via `post`/`post_later`), hence serial by construction.
+---W_{n+1} = update(W_n, msg_n). A throw anywhere in `update` becomes a `Left`; an expected
+---`Left` is skipped silently, an unexpected one is reported; either way the previous
+---snapshot is kept. Only ever invoked from the event loop (via `post`/`post_later`),
+---hence serial by construction.
 ---@param msg MSG
 local function dispatch(msg)
-  W = Either.either(function(err)
-    ENV.report(err)
-    return W
-  end, F.id, Either.join(Either.try_with(classify, update, W, msg, ENV)))
+  W = Either.from_right(
+    W,
+    salvage(
+      ENV,
+      absorb(function(w) return Either.join(Either.try_with(classify, update, w, msg, ENV)) end)
+    )(W)
+  )
 end
+
+---Lift a unit API call to one returning `true` (every effect's `Right` is non-nil).
+---@param f fun(...: any)
+---@return fun(...: any): true
+local function unit(f) return F.pipe(f, F.const(true)) end
 
 ENV = F.immutable({
   open_win = Either.capture_with(classify, vim.api.nvim_open_win),
   close_win = Either.capture_with(
     classify,
-    function(winid) return vim.api.nvim_win_close(winid, true) end
+    unit(function(winid) return vim.api.nvim_win_close(winid, true) end)
   ),
-  set_config = Either.capture_with(classify, vim.api.nvim_win_set_config),
+  set_config = Either.capture_with(classify, unit(vim.api.nvim_win_set_config)),
   set_lines = Either.capture_with(
     classify,
-    function(bufnr, lines) return vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, lines) end
+    unit(function(bufnr, lines) return vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, lines) end)
   ),
   create_buf = Either.capture_with(
     classify,
@@ -894,7 +890,7 @@ ENV = F.immutable({
   ),
   delete_buf = Either.capture_with(
     classify,
-    function(bufnr) return vim.api.nvim_buf_delete(bufnr, { force = true }) end
+    unit(function(bufnr) return vim.api.nvim_buf_delete(bufnr, { force = true }) end)
   ),
   win_get_tabpage = Either.capture_with(classify, vim.api.nvim_win_get_tabpage),
   strdisplaywidth = Either.capture_with(classify, vim.fn.strdisplaywidth),
@@ -922,7 +918,6 @@ ENV = F.immutable({
 ---@field on_lsp_detach fun(data: vim.event.lspdetach.data)
 ---@field on_resized fun()
 ---@field on_tab_enter fun()
----@field _test { update: (fun(world: World, msg: MSG, env: Env): Either<ErrorEnv, World>), world_of: (fun(states: StatesMap): World), initial: (fun(client_id: integer): ProgressState) }
 return {
   ---@param data vim.event.lspprogress.data
   on_progress = function(data) ENV.post(F.immutable({ kind = "progress", data = data })) end,
@@ -933,5 +928,4 @@ return {
   end,
   on_resized = function() ENV.post(MSG_RESIZE) end,
   on_tab_enter = function() ENV.post(MSG_TAB_ENTER) end,
-  _test = { update = update, world_of = world_of, initial = initial },
 }

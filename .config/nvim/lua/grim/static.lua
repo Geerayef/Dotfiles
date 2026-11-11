@@ -1,4 +1,5 @@
 ---GRIM.static provides a collection of static resources.
+local F = require("grim.base.func")
 ---@class GRIM.static
 local static = {
   border_simple = { "┌", "─", "┐", "│", "┘", "─", "└", "│" },
@@ -19,9 +20,7 @@ local static = {
     insert = "",
     command = "",
     lambda = "λ",
-    spinner = {
-      dots_l = { "⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷" },
-    },
+    spinner = { dots_l = { "⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷" } },
     git = {
       branch = "",
       add = " ",
@@ -79,6 +78,7 @@ local static = {
       dot_s = "·",
       ellipsis = "…",
       exclamation = "󰈅",
+      horizontal = "─",
       link = "",
       lock = "",
       space = "␣",
@@ -221,6 +221,15 @@ local static = {
       "bun.lock",
       "deno.lock",
     },
+    -- [Org]
+    {
+      "inbox.org",
+      "work.org",
+      "journal.org",
+      "roam/",
+      "TODO.org",
+      "README.org",
+    },
     -- [Generic]
     {
       "meson.build",
@@ -250,10 +259,8 @@ local static = {
       "MAKEFILE",
       "TODO",
       "TODO.md",
-      "TODO.org",
       "README",
       "README.md",
-      "README.org",
       "README.txt",
       "README.pdf",
       "license",
@@ -313,4 +320,4 @@ local static = {
 }
 
 ---@type GRIM.static
-return static
+return F.immutable(static)
