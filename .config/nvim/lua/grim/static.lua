@@ -1,5 +1,7 @@
----GRIM.static provides a collection of static resources.
-local F = require("grim.base.func")
+--- ~ Static: constant resources (borders, icons, root markers, grammars) -------------------- ~ ---
+---
+---The data is a tree of tables, guarded at each level (`F.immutable_deep`): no code can add a
+---key. Plugins can still copy it with `vim.deepcopy`.
 ---@class GRIM.static
 local static = {
   border_simple = { "┌", "─", "┐", "│", "┘", "─", "└", "│" },
@@ -131,22 +133,16 @@ local static = {
       "dune-workspace",
       ".ocamlformat",
       ".ocp-indent",
-      "*.opam",
       ".opam",
-      "*.dune",
-      "*.ml",
-      "*.mli",
     },
     -- [Haskell]
     {
-      "*.cabal",
       "cabal.project",
       "cabal.project.local",
       "hie.yaml",
       "stack.yaml",
       "package.yaml",
       "package.yaml.lock",
-      "*.hs",
     },
     -- [Go]
     {
@@ -155,7 +151,6 @@ local static = {
       "go.mod",
       "go.work",
       "go.sum",
-      "*.go",
     },
     -- [Rust]
     {
@@ -186,7 +181,7 @@ local static = {
     -- [sh]
     { ".shellcheckrc", "shellcheckrc" },
     -- [Fish]
-    { "config.fish", "conf.d", "*.fish" },
+    { "config.fish", "conf.d" },
     -- [C/C++]
     {
       ".ccls",
@@ -195,8 +190,6 @@ local static = {
       ".clangd",
       ".clang-tidy",
       ".clang-format",
-      "*.cmake",
-      "cmake*/",
       "CMakePresets.json",
       "CTestConfig.cmake",
     },
@@ -234,9 +227,6 @@ local static = {
     {
       "meson.build",
       "meson_options.txt",
-      "*.ini",
-      "*.conf",
-      "*.json",
       "config",
       "config.ini",
       "config.toml",
@@ -267,18 +257,21 @@ local static = {
       "LICENSE",
       ".git/",
       ".gitignore",
-      "src/",
-      "bin/",
-      "lib/",
-      "test/",
-      "build/",
-      "_build/",
-      "scripts/",
-      "out/",
-      "assets/",
-      "static/",
-      "app/",
     },
+  },
+  root_fallbacks = {
+    "src/",
+    "bin/",
+    "lib/",
+    "test/",
+    "build/",
+    "_build/",
+    "scripts/",
+    "out/",
+    "assets/",
+    "static/",
+    "app/",
+    "target/",
   },
   treesitter_grammars = {
     "gitcommit",
@@ -320,4 +313,4 @@ local static = {
 }
 
 ---@type GRIM.static
-return F.immutable(static)
+return require("grim.base.func").immutable_deep(static)

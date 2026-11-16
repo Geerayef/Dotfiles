@@ -1,6 +1,8 @@
 vim.g.mapleader = " "
 vim.g.maplocalleader = " "
 
+local notify = GRIM.notify.now
+
 ---Map key sequence to action.
 ---Verbose. Buffer local.
 ---@param mode string|table # Mode{s}
@@ -67,13 +69,13 @@ map("n", "<leader>tmh", "<cmd>tabmove -1<CR>", "[t]ab [m]ove [h] left")
 map(
   "n",
   "]d",
-  function() vim.diagnostic.jump({ count = 1, float = true }) end,
+  function() vim.diagnostic.jump({ count = 1, float = false }) end,
   "Next ] [d]iagnostic"
 )
 map(
   "n",
   "[d",
-  function() vim.diagnostic.jump({ count = -1, float = true }) end,
+  function() vim.diagnostic.jump({ count = -1, float = false }) end,
   "Previous [ [d]iagnostic"
 )
 
@@ -88,17 +90,18 @@ vim.api.nvim_set_keymap("c", "<M-f>", "<S-Right>", {})
 
 -- Terminal
 map("t", "<Esc>", "<C-\\><C-n>", "Terminal escape")
+map("t", "<M-[>", "<Esc>", "Terminal escape")
 
 -- Navigation
 map("n", "<leader>cd", function()
   cmd({ cmd = "cd", args = { "%:p:h" } })
-  GRIM.func.notify("INFO", string.format("CWD: %s", vim.fn.getcwd()))
+  notify("info", string.format("CWD: %s", vim.fn.getcwd()))
 end, "[c]hange to current working [d]irectory")
 
 -- ~ Plugin --------------------------------------------------------------- ~ --
 
 map("n", "<leader>L", cmd.Lazy, "[L]azy")
-map("n", "<leader>f", cmd.Oil, "Oil [f]ile browser")
+map("n", "<leader>F", cmd.Oil, "Oil [f]ile browser")
 map("n", "<leader>of", "<cmd>Oil --float<CR>", "[o]il [f]loat")
 map("n", "<leader>u", cmd.UndotreeToggle, "[u]ndo tree")
 map(
@@ -121,6 +124,8 @@ map("n", "<leader>sw", "<cmd>FzfLua grep_cword<CR>", "FzfLua [s]earch [w]ord")
 map("n", "<leader>sd", "<cmd>FzfLua diagnostics_document<CR>", "FzfLua [s]earch [d]iagnostics")
 map("n", "<leader>wd", "<cmd>FzfLua diagnostics_workspace<CR>", "FzfLua [w]orkspace [d]iagnostrics")
 map("n", "<leader>ss", "<cmd>FzfLua spell_suggest<CR>", "FzFLua [s]earch [s]pell suggestions")
+map("n", "<leader>st", "<cmd>FzfLua tabs<CR>", "FzFLua [s]earch [t]abs")
+map("n", "<leader>sq", "<cmd>FzfLua quickfix<CR>", "FzFLua [s]earch [q]uickfix")
 map("n", "<leader>?", "<cmd>FzfLua oldfiles<CR>", "[?] FzfLua recent files")
 map("n", "<leader> ", "<cmd>FzfLua buffers<CR>", "[ ] FzfLua open buffers")
 map("n", "<leader>/", "<cmd>FzfLua blines<CR>", "[/] FzfLua search buffer")
@@ -225,16 +230,9 @@ map("n", "<M-d>F", function()
 end, "DAP [F]rames")
 map("n", "<M-d>H", function() return require("dap.ui.widgets").hover() end, "DAP [H]over")
 
--- NoNeckPain
-map("n", "<leader>Zen", function()
-  require("twilight").toggle()
-  require("no-neck-pain").toggle()
-end, "NoNeckPain [Zen]")
-map("n", "<leader>Zp", cmd.NoNeckPainScratchPad, "NoNeckPain [Z]en scratch [p]ad")
-
 -- ~ LSP ------------------------------------------------------------------ ~ --
 
-Key = {}
+local Key = {}
 function Key.LSP(_, buf)
   local blsp = vim.lsp.buf
   bmap("n", "K", function() blsp.hover({ border = GRIM.static.border }) end, buf, "LSP hover")

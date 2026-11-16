@@ -1,35 +1,60 @@
---- ~ Functional combinators ----------------------------------------------------------------- ~ ---
+--- ~ Func: functional combinators and immutable tables -------------------------------------- ~ ---
 ---
+---The combinators of this module are the usual ones of Haskell and OCaml: `id`, `const`, `flip`,
+---`curry`, `compose`, `pipe`, `fix` and others. The guards (`immutable`, `freeze`,
+---`immutable_deep`, `brand`) make tables that no code can change after construction.
+---
+---```lua
+---local inc = F.partial(function(a, b) return a + b end, 1)
+---F.compose(tostring, inc)(41) -- "42"
+---```
 ---@class GRIM.base.Func
 local F = {}
 
+-- Constants ---------------------------------------------------------------------------------------
+
+---The guard of `immutable` and `freeze`. A write of a new key raises an error. `getmetatable`
+---gives `false`, so no code can remove the guard.
 local MT = {
   __newindex = function() error("Attempt to modify immutable table") end,
   __metatable = false,
 }
 
---- Utility ----------------------------------------------------------------------------------------
+---The guard of `immutable_deep`. It has no `__metatable` field, so `getmetatable` gives this
+---table. (`vim.deepcopy` calls `setmetatable(copy, getmetatable(orig))`. For a table of
+---`immutable`, `getmetatable` gives `false`, and `setmetatable` raises an error.)
+local DEEP_MT = { __newindex = MT.__newindex }
+
+---The boxes of the values that a table cannot hold: `nil` (as a key or a value) and NaN (as a
+---key). Each box is a unique table.
+local NIL, NAN = setmetatable({}, MT), setmetatable({}, MT)
+
+-- Utility -----------------------------------------------------------------------------------------
 
 ---@param i integer
 ---@return boolean
-local function pzero(i) return i == 0 end
+local function is_zero(i) return i == 0 end
 
----@param p fun(...: any): any
+---Return `true` if `p(...)` is truthy (any value except `false` and `nil`).
+---@param p fun(...: any): any # any: variadic
+---@param ... any # The arguments of `p`. (any: variadic)
 ---@return boolean
-local function holds(p, ...) return p(...) and true or false end
+local function holds(p, ...) return not not p(...) end
 
----Non-tail by necessity (builds a multi-value result); depth == #fns.
----@param fns (fun(...: any): any)[]
+---Apply `fns[i]`, ..., `fns[n]` to the same arguments, and return all results. This recursion is
+---not a tail call, because it makes a list of results. Its depth is `n - i + 1`.
+---@param fns (fun(...: any): any)[] # any: variadic
 ---@param i integer
 ---@param n integer
----@return any ...
+---@param ... any # The arguments of each function. (any: variadic)
+---@return any, any ... # The first result of `fns[i]`, then the results of the others. (any: variadic)
 local function fan(fns, i, n, ...)
   if i > n then return end
   return fns[i](...), fan(fns, i + 1, n, ...)
 end
 
----Immutable (copy-based) guard: reads (incl. `pairs` / `#`) work; writing new keys raises.
----Shallow copy — nested tables are shared (only the outer table is guarded).
+---Return a guarded copy of `t`. A read works (also `pairs` and `#`); a write of a new key raises
+---an error. The copy is shallow: a table in `t` is shared, and it has no guard.
 ---@generic T: table
 ---@param t T
 ---@return T
@@ -41,19 +66,44 @@ function F.immutable(t)
   return setmetatable(copy, MT)
 end
 
----Immutable (in-place) guard for a FRESH table the caller relinquishes (ownership transfer):
----same guarantee as `immutable` without the copy. Never pass a shared/aliased table.
+---Guard `t` in place and return it. The guard is the guard of `immutable`, without the copy. Give
+---only a new table that no other code has. (The caller gives the table to `freeze`: after the call,
+---no code can change it.)
 ---@generic T: table
 ---@param t T
 ---@return T
 function F.freeze(t) return setmetatable(t, MT) end
 
----Nominal brand (an abstract type's private tag): `seal` freezes a FRESH table (as `freeze`)
----and tags it; `is` recognises exactly the sealed tables in O(1). The tag is the
----metatable's `__metatable`, so `getmetatable` yields it and no other table carries it.
----Create one brand per algebraic data type, inside its implementing module only.
----@return fun(t: table): table # Seal
----@return fun(x: any): boolean # Is
+---@generic T
+---@param v T
+---@return T
+local function deep_copy(v)
+  if type(v) ~= "table" then return v end
+  return F.immutable_deep(v)
+end
+
+---Return a guarded copy of the tree of tables `t`: as `immutable`, for `t` and for each table in
+---`t`. Use it for static data that goes out of GRIM (for example the options of a plugin).
+---`vim.deepcopy` can copy the result, and the copy has the guard too.
+---
+---`t` must be a tree. A table that occurs two times is copied two times. A cycle never ends.
+---@generic T: table
+---@param t T
+---@return T
+function F.immutable_deep(t)
+  local copy = {}
+  for k, v in pairs(t) do
+    copy[k] = deep_copy(v)
+  end
+  return setmetatable(copy, DEEP_MT)
+end
+
+---Make a brand: the private tag of an abstract type. `seal` freezes a new table (as `freeze`) and
+---tags it. `is` is `true` only for a sealed table, in O(1). The tag is the `__metatable` field of
+---the metatable: `getmetatable` gives it, and no other table has it. Make one brand for each
+---algebraic data type, in the module that implements the type.
+---@return fun(t: table): table # Seal: freeze and tag a new table.
+---@return fun(x: unknown): boolean # Is: `true` if `x` is sealed by this brand.
 function F.brand()
   local tag = {}
   local mt = { __newindex = MT.__newindex, __metatable = tag }
@@ -62,43 +112,52 @@ function F.brand()
   end
 end
 
---- Combinators ------------------------------------------------------------------------------------
+-- Combinators -------------------------------------------------------------------------------------
 
+---Apply `step` to the state until `done` is true, then return the state (Haskell: `until`). The
+---state can have more than one value. The recursion is a tail call, so the stack does not grow.
 ---@generic A
 ---@overload fun(done: (fun(a: A): boolean), step: (fun(a: A): A), a: A): A
----@param done fun(...: any): boolean
----@param step fun(...: any): any  # returns the next state (multi-value)
----@param ... any
----@return any ...
+---@param done fun(...: any): boolean # any: variadic
+---@param step fun(...: any): any  # Returns the next state (one or more values). (any: variadic)
+---@param ... any # any: variadic
+---@return any ... # any: variadic
 local function until_(done, step, ...)
   if done(...) then return ... end
   return until_(done, step, step(...))
 end
 F.until_ = until_
 
----Identity.
+---Return `a` (identity).
 ---@generic A
 ---@param a A
 ---@return A
 function F.id(a) return a end
 
----Constant: a function that ignores its argument and returns `c`.
+---Do nothing: ignore all arguments and return nothing. Use it as the default of an optional
+---callback (Haskell: `const (pure ())`).
+---@type fun(...: any) # any: arguments ignored
+F.noop = function() end
+
+---Return a function that ignores its arguments and returns `c` (Haskell: `const`).
 ---@generic A
 ---@param c A
----@return fun(...: any): A
+---@return fun(...: any): A # any: arguments ignored
 function F.const(c)
   return function() return c end
 end
 
----Swap the first two arguments of `f` (variadic passthrough).
+---Return `f` with its first two arguments in the opposite order (Haskell: `flip`). The other
+---arguments go to `f` unchanged.
 ---@generic A, B, C
----@param f fun(a: A, b: B, ...: any): C
----@return fun(b: B, a: A, ...: any): C
+---@param f fun(a: A, b: B, ...: any): C # any: variadic
+---@return fun(b: B, a: A, ...: any): C # any: variadic
 function F.flip(f)
   return function(b, a, ...) return f(a, b, ...) end
 end
 
----Curry a two-argument function into two successive one-argument functions.
+---Change a function of two arguments into a function of one argument that returns a function of
+---one argument (Haskell: `curry`).
 ---@generic A, B, C
 ---@param f fun(a: A, b: B): C
 ---@return fun(a: A): fun(b: B): C
@@ -108,7 +167,7 @@ function F.curry(f)
   end
 end
 
----Curry a three-argument function into three successive one-arugment functions.
+---Change a function of three arguments into three nested functions of one argument each.
 ---@generic A, B, C, D
 ---@param f fun(a: A, b: B, c: C): D
 ---@return fun<A>(a: A): fun(b: B): fun(c: C): D
@@ -120,7 +179,8 @@ function F.curry3(f)
   end
 end
 
----Uncurry a two-curried function `f` into a single function accepting two arugments.
+---Change two nested functions of one argument into one function of two arguments (Haskell:
+---`uncurry`).
 ---@generic A, B, C
 ---@param f fun(a: A): fun(b: B): C
 ---@return fun(a: A, b: B): C
@@ -128,7 +188,7 @@ function F.uncurry(f)
   return function(a, b) return f(a)(b) end
 end
 
----Uncurry a three-curried function `f` into a single function accepting two arugments.
+---Change three nested functions of one argument into one function of three arguments.
 ---@generic A, B, C, D
 ---@param f fun(a: A): fun(b: B): fun(c: C): D
 ---@return fun(a: A, b: B, c: C): D
@@ -136,83 +196,108 @@ function F.uncurry3(f)
   return function(a, b, c) return f(a)(b)(c) end
 end
 
----`f $ x`: apply `f` to the arguments.
+---Apply `f` to the arguments (Haskell: `f $ x`).
 ---@generic A, B, C, R
 ---@overload fun(f: fun(a: A): R, a: A): R
 ---@overload fun(f: fun(a: A, b: B): R, a: A, b: B): R
 ---@overload fun(f: fun(a: A, b: B, c: C): R, a: A, b: B, c: C): R
----@param f fun(...: any): any
----@param ... any
----@return any
+---@param f fun(...: any): any # any: variadic
+---@param ... any # any: variadic
+---@return any # any: variadic
 function F.apply(f, ...) return f(...) end
 
----Partially apply leading arguments to `f` (nil-safe; variadic; `any` is unavoidable).
+---Give the first arguments to `f` now, and the other arguments later (partial application). An
+---argument can be `nil`. The types use `any`, because LuaCATS has no variadic generics.
 ---@generic A, B, C, R
 ---@overload fun(f: (fun(a: A): R), a: A): fun(): R
 ---@overload fun(f: (fun(a: A, b: B): R), a: A): fun(b: B): R
 ---@overload fun(f: (fun(a: A, b: B): R), a: A, b: B): fun(): R
 ---@overload fun(f: (fun(a: A, b: B, c: C): R), a: A): fun(b: B, c: C): R
 ---@overload fun(f: (fun(a: A, b: B, c: C): R), a: A, b: B): fun(c: C): R
----@param f fun(...: any): any
----@param ... any
----@return fun(...: any): any
+---@param f fun(...: any): any # any: variadic
+---@param ... any # any: variadic
+---@return fun(...: any): any # any: variadic
 function F.partial(f, ...)
   local pre, n = { ... }, select("#", ...)
+  ---Put the argument `pre[i]` before the others; count down to 0.
+  ---@param i integer
+  ---@param ... any # any: variadic
+  ---@return integer, any, any ... # any: variadic
   local function step(i, ...) return i - 1, pre[i], ... end
-  return function(...) return f(select(2, until_(pzero, step, n, ...))) end
+  return function(...) return f(select(2, until_(is_zero, step, n, ...))) end
 end
 
----Left-to-right pipeline: apply the given functions in order (heterogeneous chain);
----all return values are threaded onward.
----@param ... fun(...: any): any
----@return fun(...: any): any
+---Compose the functions from left to right: `pipe(f, g)(x) == g(f(x))`. Each function gets all
+---the results of the function before it. The functions can have different types.
+---@param ... fun(...: any): any # any: variadic
+---@return fun(...: any): any # any: variadic
 function F.pipe(...)
   local fns, n = { ... }, select("#", ...)
+  ---@param i integer
+  ---@return boolean
   local function done(i) return i > n end
+  ---Apply `fns[i]` to the results of the function before it.
+  ---@param i integer
+  ---@param ... any # any: variadic
+  ---@return integer, any ... # any: variadic
   local function step(i, ...) return i + 1, fns[i](...) end
   return function(...) return select(2, until_(done, step, 1, ...)) end
 end
 
----Right-to-left composition of N functions: `compose(f, g, h)(x) == f(g(h(x)))`.
----@param ... fun(...: any): any
----@return fun(...: any): any
+---Compose the functions from right to left: `compose(f, g, h)(x) == f(g(h(x)))`.
+---@param ... fun(...: any): any # any: variadic
+---@return fun(...: any): any # any: variadic
 function F.compose(...)
   local fns, n = { ... }, select("#", ...)
+  ---Apply `fns[i]` to the results of the function after it; count down to 0.
+  ---@param i integer
+  ---@param ... any # any: variadic
+  ---@return integer, any ... # any: variadic
   local function step(i, ...) return i - 1, fns[i](...) end
-  return function(...) return select(2, until_(pzero, step, n, ...)) end
+  return function(...) return select(2, until_(is_zero, step, n, ...)) end
 end
 
----Fan-out (Haskell `&&&`): one input, every function's result as multiple returns.
+---Apply each function to the same input, and return all the results (Haskell: `&&&`).
 ---@generic A, B, C, D
 ---@overload fun(f: (fun(a: A): B), g: fun(a: A): C): fun(a: A): B, C
 ---@overload fun(f: (fun(a: A): B), g: (fun(a: A): C), h: fun(a: A): D): fun(a: A): B, C, D
----@param ... fun(...: any): any
----@return fun(...: any): any ...
+---@param ... fun(...: any): any # any: variadic
+---@return fun(...: any): any ... # any: variadic
 local function juxt(...)
   local fns, n = { ... }, select("#", ...)
   return function(...) return fan(fns, 1, n, ...) end
 end
 F.juxt = juxt
 
----Fan-out then fan-in: `converge(h, f, g)(x) == h(f(x), g(x))`.
+---Apply each function to the input, then give the results to `combine`:
+---`converge(h, f, g)(x) == h(f(x), g(x))`.
 ---@generic A, B, C, D, R
 ---@overload fun(combine: (fun(b: B, c: C): R), f: (fun(a: A): B), g: fun(a: A): C): fun(a: A): R
 ---@overload fun(combine: (fun(b: B, c: C, d: D): R), f: (fun(a: A): B), g: (fun(a: A): C), h: fun(a: A): D): fun(a: A): R
----@param combine fun(...: any): any
----@param ... fun(...: any): any
----@return fun(...: any): any
+---@param combine fun(...: any): any # any: variadic
+---@param ... fun(...: any): any # any: variadic
+---@return fun(...: any): any # any: variadic
 function F.converge(combine, ...)
   local branches = juxt(...)
   return function(...) return combine(branches(...)) end
 end
 
----`stop` is the verdict that short-circuits (false for all_of, true for any_of).
+---Make the quantifier of `all_of` and `any_of`. When a predicate gives `stop`, the result is `stop`
+---and the other predicates do not run. (`stop` is `false` for `all_of`, `true` for `any_of`.)
 ---@param stop boolean
----@param ps (fun(...: any): any)[]
+---@param ps (fun(...: any): any)[] # any: variadic
 ---@param n integer
----@return fun(...: any): boolean
+---@return fun(...: any): boolean # any: variadic
 local function quantify(stop, ps, n)
+  ---@param i integer
+  ---@param flag boolean # The result so far.
+  ---@return boolean
   local function done(i, flag) return flag == stop or i > n end
+  ---Apply the predicate `ps[i]`. The arguments go on to the next predicate.
+  ---@param i integer
+  ---@param _ boolean # The result so far (replaced).
+  ---@param ... any # any: variadic
+  ---@return integer, boolean, any ... # any: variadic
   local function step(i, _, ...) return i + 1, holds(ps[i], ...), ... end
   return function(...)
     local _, flag = until_(done, step, 1, not stop, ...)
@@ -220,21 +305,22 @@ local function quantify(stop, ps, n)
   end
 end
 
----Conjunction of predicates (short-circuits; `all_of()` is true).
+---Return the conjunction of the predicates. It stops at the first `false`. `all_of()` is `true`.
 ---@generic A
 ---@param ... fun(a: A): boolean
 ---@return fun(a: A): boolean
 function F.all_of(...) return quantify(false, { ... }, select("#", ...)) end
 
----Disjunction of predicates (short-circuits; `any_of()` is false).
+---Return the disjunction of the predicates. It stops at the first `true`. `any_of()` is `false`.
 ---@generic A
 ---@param ... fun(a: A): boolean
 ---@return fun(a: A): boolean
 function F.any_of(...) return quantify(true, { ... }, select("#", ...)) end
 
----Wrap `f` in a one-argument function, applying `f` to `a` returning `a`.
+---Return a function that applies `f` to its argument `a`, then returns `a`. Use it to observe a
+---value in a pipeline.
 ---@generic A
----@param f fun(a: A): any
+---@param f fun(a: A): any # any: result ignored
 ---@return fun(a: A): A
 function F.tap(f)
   return function(a)
@@ -243,12 +329,29 @@ function F.tap(f)
   end
 end
 
----@param p fun(...: any): boolean
----@return fun(...: any): boolean
+---Select a value by a boolean: `t` if `p` is true, else `f`. Haskell: `Data.Bool.bool f t p`.
+---
+---Lua has no conditional expression, and `p and t or f` gives `f` when `t` is `false` or `nil`.
+---Use `F.bool` instead. Lua evaluates both `f` and `t` before the call: if a value is expensive
+---or has an effect, use a guard clause (`if p then return t end return f`).
+---@generic A
+---@param f A
+---@param t A
+---@param p boolean
+---@return A
+function F.bool(f, t, p)
+  if p then return t end
+  return f
+end
+
+---Return the negation of the predicate `p`.
+---@param p fun(...: any): boolean # any: variadic
+---@return fun(...: any): boolean # any: variadic
 function F.negate(p)
   return function(...) return not p(...) end
 end
 
+---Apply `f` to both arguments, then `op` to the results (Haskell: `on`):
 ---`on(op, f)(a, b) == op(f(a), f(b))`.
 ---@generic A, B, C
 ---@param op fun(x: B, y: B): C
@@ -258,37 +361,37 @@ function F.on(op, f)
   return function(a, b) return op(f(a), f(b)) end
 end
 
----Anonymous recursion: `fix(f)(...) == f(fix(f), ...)`. Recursive call in tail
----position stays a proper tail call.
----@param f fun(self: (fun(...: any): any), ...: any): any
----@return fun(...: any): any
+---Recursion without a name (Haskell: `fix`): `fix(f)(...) == f(fix(f), ...)`. A recursive call
+---in a tail position stays a tail call.
+---@param f fun(self: (fun(...: any): any), ...: any): any # any: variadic
+---@return fun(...: any): any # any: variadic
 function F.fix(f)
   local g
   g = function(...) return f(g, ...) end
   return g
 end
 
----Unique sentinels boxing the values a table cannot hold: `nil` (key or value) and NaN (key).
-local NIL, NAN = setmetatable({}, MT), setmetatable({}, MT)
-
----@param x any
----@return any
+---Put `x` in a box if a table cannot hold it as a key.
+---@param x unknown
+---@return unknown # `x`, or its box.
 local function box(x)
   if x == nil then return NIL end
   if x ~= x then return NAN end
   return x
 end
 
----@param x any
----@return any
+---Take `x` out of its box (the inverse of `box`).
+---@param x unknown # A box, or another value.
+---@return unknown
 local function unbox(x)
   if x == NIL then return nil end
   if x == NAN then return 0 / 0 end
   return x
 end
 
----Memoise a one-argument function by argument identity (`f` runs once per distinct arg,
----`nil` and NaN included). A `nil` result is cached as well. Only the first result is kept.
+---Memoise a function of one argument. The cache key is the identity of the argument, so `f` runs
+---one time for each different argument (also `nil` and NaN). A `nil` result is kept too. Only the
+---first result of `f` is kept.
 ---@generic A, B
 ---@param f fun(a: A): B
 ---@return fun(a: A): B
@@ -301,7 +404,7 @@ function F.memoize(f)
   end
 end
 
----Run `f` at most once; later calls return the first result.
+---Return a function that runs `f` one time only. Each later call returns the first result.
 ---@generic A
 ---@param f fun(): A
 ---@return fun(): A

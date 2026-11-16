@@ -18,12 +18,7 @@ return {
   {
     "nvim-treesitter/nvim-treesitter-context",
     event = "BufReadPost",
-    opts = {
-      max_lines = 1,
-      multiline_threshold = 2,
-      trim_scope = "inner",
-      separator = "─",
-    },
+    opts = { max_lines = 1, multiline_threshold = 2, trim_scope = "inner", separator = "─" },
   },
   {
     "nvim-treesitter/nvim-treesitter-textobjects",

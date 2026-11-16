@@ -1,225 +1,187 @@
----GRIM.hl provides color and highlight groups management utilities.
+--- ~ Hl: colours and highlight groups ------------------------------------------------------- ~ ---
+---
+---Two parts:
+---
+---  - **Colour algebra (pure).** A colour is an `Rgb` record. `parse_hex` and `of_int` make one
+---    from the two forms that Neovim uses (`"#rrggbb"` and `0xrrggbb`); `to_hex` and `to_int`
+---    give them back. `blend` mixes two colours. `normalise` and `blend_attrs` work on the
+---    attributes of a highlight group and return new tables (they never change an argument).
+---  - **Edge (effects).** `get` reads a group, `set` and `set_default` define one. Each returns a
+---    value: `get` gives `Maybe`, `set` gives `Either`.
+---
+---```lua
+---local red = Hl.parse_hex("#ff0000")                    -- Just { r = 255, g = 0, b = 0 }
+---local mid = Maybe.map(function(c) return Hl.to_hex(Hl.blend(c, Hl.BLACK, 0.5)) end, red)
+---Hl.set("MyGroup", { fg = Maybe.from_maybe("#808080", mid) })
+---```
 ---@class GRIM.hl
-local hl = {}
+local Hl = {}
 
----Wrapper for `nvim_get_hl()`.
----Does not create a highlight group if it doesn't exist.
----(Default: `opts.create = false`).
----`opts.winhl_link`: Get highlight attributes without effect of `winhl`
----@param nsid integer # Namespace ID
----@param opts vim.api.keyset.get_highlight
----@return vim.api.keyset.get_hl_info # Highlight attributes
-function hl.get(nsid, opts)
-  local link_p = opts.link == false
-  opts.link = nil
-  opts.create = opts.create or false
-  local hlinfo = vim.api.nvim_get_hl(nsid, opts)
-  if link_p then
-    while hlinfo.link do
-      opts.name = hlinfo.link
-      hlinfo = vim.api.nvim_get_hl(nsid, opts)
-    end
-  end
-  return hlinfo
+local Either = require("grim.base.monad.either")
+local F = require("grim.base.func")
+local Map = require("grim.base.map")
+local Maybe = require("grim.base.monad.maybe")
+local Pred = require("grim.base.pred")
+local bit = require("bit")
+
+-- Types -------------------------------------------------------------------------------------------
+
+---A colour. Each channel is an integer from 0 to 255.
+---@class GRIM.hl.Rgb
+---@field r integer
+---@field g integer
+---@field b integer
+
+-- Colour algebra ----------------------------------------------------------------------------------
+
+---@param r integer
+---@param g integer
+---@param b integer
+---@return GRIM.hl.Rgb
+local function rgb(r, g, b) return F.freeze({ r = r, g = g, b = b }) end
+
+---@type GRIM.hl.Rgb
+Hl.BLACK = rgb(0, 0, 0)
+
+---@type GRIM.hl.Rgb
+Hl.WHITE = rgb(255, 255, 255)
+
+---Parse `"#rrggbb"` (upper or lower case). Each other value gives `Nothing`.
+---@param s unknown
+---@return Maybe<GRIM.hl.Rgb>
+function Hl.parse_hex(s)
+  if not Pred.is_string(s) then return Maybe.nothing() end
+  local r, g, b = string.match(s, "^#(%x%x)(%x%x)(%x%x)$")
+  if r == nil then return Maybe.nothing() end
+  return Maybe.just(rgb(tonumber(r, 16), tonumber(g, 16), tonumber(b, 16)))
 end
 
----Highlight text in buffer, clear previous highlight if any exists.
----@param bufid integer # Buffer ID
----@param hlid string # Highlight group ID
----@param range { start: [ integer, integer ], finish: [ integer, integer ] } # Range is two line-column pairs
----@return nil
-function hl.apply(bufid, hlid, range)
-  if not vim.api.nvim_buf_is_valid(bufid) then return end
-  if range and type(range) ~= "table" then return end
-  if not (range.start and range.finish) then return end
-  if not (#range.start ~= 2 and #range.finish ~= 2) then return end
-  local nsid = vim.api.nvim_create_namespace(hlid)
-  vim.api.nvim_buf_clear_namespace(bufid, nsid, 0, -1)
-  vim.hl.range(bufid, nsid, hlid, range.start, range.finish)
+---Read the integer form `0xrrggbb` (as `nvim_get_hl` gives it). Each other value gives `Nothing`.
+---@param n unknown
+---@return Maybe<GRIM.hl.Rgb>
+function Hl.of_int(n)
+  if not Pred.is_integer(n) or n < 0 or n > 0xffffff then return Maybe.nothing() end
+  return Maybe.just(rgb(bit.rshift(n, 16), bit.band(bit.rshift(n, 8), 0xff), bit.band(n, 0xff)))
 end
 
----Merge highlight attributes.
----In case of conflict use values from the right most highlight group.
----@param ... string # Highlight group names
----@return vim.api.keyset.highlight # Merged highlight attributes
-function hl.merge(...)
-  local hlids = vim.tbl_filter(function(e) return e ~= nil end, { ... })
-  local hl_attributes = vim.tbl_map(
-    function(hlid) return hl.get(0, { name = hlid, link = false }) end,
-    hlids
+---@param c GRIM.hl.Rgb
+---@return string # `"#rrggbb"`, in lower case.
+function Hl.to_hex(c) return string.format("#%02x%02x%02x", c.r, c.g, c.b) end
+
+---@param c GRIM.hl.Rgb
+---@return integer # `0xrrggbb`.
+function Hl.to_int(c) return c.r * 0x10000 + c.g * 0x100 + c.b end
+
+---@param x number
+---@return integer
+local function round(x) return math.floor(x + 0.5) end
+
+---Mix two colours: each channel is `alpha * a + (1 - alpha) * b`, rounded. `alpha = 1` gives
+---`a`, and `alpha = 0` gives `b`. An `alpha` outside 0 to 1 is clamped.
+---@param a GRIM.hl.Rgb
+---@param b GRIM.hl.Rgb
+---@param alpha number
+---@return GRIM.hl.Rgb
+function Hl.blend(a, b, alpha)
+  local t = math.max(0, math.min(1, alpha))
+  return rgb(
+    round(t * a.r + (1 - t) * b.r),
+    round(t * a.g + (1 - t) * b.g),
+    round(t * a.b + (1 - t) * b.b)
   )
-  return vim.tbl_extend("force", unpack(hl_attributes))
 end
 
----@param attribute "fg"|"bg"|"ctermfg"|"ctermbg"
----@param fbg? string|integer # Fore/Back ground
----@param default? integer
----@return integer|string|nil
-local attribute_normalise = function(attribute, fbg, default)
-  if not fbg then return default end
-  local type_fbg = type(fbg)
-  if type_fbg == "number" then
-    if attribute:match("^cterm") then return fbg >= 0 and fbg <= 255 and fbg or default end
-    return fbg
-  end
-  if type_fbg == "string" then
-    if vim.fn.hlexists(fbg) == 1 then return hl.get(0, { name = fbg, link = false })[attribute] end
-    if fbg:match("^#%x%x%x%x%x%x$") and attribute:match("^cterm") then return default end
-    return fbg
-  end
-  return default
+-- Attributes --------------------------------------------------------------------------------------
+
+---@param n unknown
+---@return boolean
+local function is_cterm_colour(n) return Pred.is_integer(n) and n >= 0 and n <= 255 end
+
+---@param v unknown
+---@param k string
+---@return boolean
+local function is_valid(v, k)
+  if k == "ctermfg" or k == "ctermbg" then return is_cterm_colour(v) end
+  return true
 end
 
----Normalise highlight attributes.
----@param attribute vim.api.keyset.highlight
----@return table
-function hl.normalise(attribute)
-  if attribute.link then
-    if #vim.tbl_keys(attribute) < 2 then return attribute end
-    attribute.fg = attribute_normalise("fg", attribute.fg)
-    attribute.bg = attribute_normalise("bg", attribute.bg)
-    local hl_linked = type(attribute.link) == "string" and { name = attribute.link, link = false }
-      or { id = attribute.link, link = false }
-    attribute = vim.tbl_extend("force", hl.get(0, hl_linked) or {}, attribute)
-    attribute.link = nil
-    return attribute
-  end
-  attribute.fg = attribute_normalise("fg", attribute.fg)
-  attribute.bg = attribute_normalise("bg", attribute.bg)
-  attribute.ctermfg = attribute_normalise("ctermfg", attribute.ctermfg or attribute.fg)
-  attribute.ctermbg = attribute_normalise("ctermbg", attribute.ctermbg or attribute.bg)
-  return attribute
+---Return `attrs` without the terminal colours that `nvim_set_hl` rejects: a `ctermfg` or
+---`ctermbg` that is not an integer from 0 to 255 (for example a `"#rrggbb"` string).
+---@param attrs vim.api.keyset.highlight
+---@return vim.api.keyset.highlight
+function Hl.normalise(attrs)
+  return Map.fold_with_key(function(out, v, k)
+    if is_valid(v, k) then out[k] = v end
+    return out
+  end, {}, attrs)
 end
 
----Wrapper for `nvim_set_hl()`.
----@param nsid integer
+---Return the colour of the attribute `key` of `attrs`, in either form.
+---@param attrs table
+---@param key "fg" | "bg"
+---@return Maybe<GRIM.hl.Rgb>
+local function colour_of(attrs, key)
+  local v = attrs[key]
+  if Pred.is_string(v) then return Hl.parse_hex(v) end
+  return Hl.of_int(v)
+end
+
+---Mix the colour `key` of `a` and `b` (see `blend`). If only one of them has the colour, use it.
+---@param a table
+---@param b table
+---@param key "fg" | "bg"
+---@param alpha number
+---@return Maybe<string>
+local function blend_key(a, b, key, alpha)
+  local ca, cb = colour_of(a, key), colour_of(b, key)
+  local mixed = Maybe.map2(function(x, y) return Hl.blend(x, y, alpha) end, ca, cb)
+  return Maybe.map(Hl.to_hex, Maybe.alt(mixed, Maybe.alt(ca, cb)))
+end
+
+---Return the attributes of `b` merged over `a`, with `fg` and `bg` mixed (see `blend`).
+---@param a vim.api.keyset.highlight
+---@param b vim.api.keyset.highlight
+---@param alpha number
+---@return vim.api.keyset.highlight
+function Hl.blend_attrs(a, b, alpha)
+  local colours = Map.from_entries(Maybe.cat_maybes({
+    Maybe.map(function(c) return { "fg", c } end, blend_key(a, b, "fg", alpha)),
+    Maybe.map(function(c) return { "bg", c } end, blend_key(a, b, "bg", alpha)),
+  }))
+  return Map.merge_all({ a, b, colours })
+end
+
+-- Edge --------------------------------------------------------------------------------------------
+
+---Read the effective attributes of the group `name` in the global namespace. Links are followed
+---(`link = false`), and a missing group is not created (`create = false`). `Nothing` if the group
+---does not exist or is cleared.
 ---@param name string
----@param attributes vim.api.keyset.highlight # Highlight attributes
----@return nil
-function hl.set(nsid, name, attributes) vim.api.nvim_set_hl(nsid, name, hl.normalise(attributes)) end
+---@return Maybe<vim.api.keyset.get_hl_info>
+function Hl.get(name)
+  return Maybe.filter(
+    function(attrs) return next(attrs) ~= nil end,
+    Either.to_maybe(
+      Either.try(vim.api.nvim_get_hl, 0, { name = name, link = false, create = false })
+    )
+  )
+end
 
----Set default highlight attributes, normalise highlight attributes before setting.
----@param nsid integer
+---Define the group `name` in the global namespace with `normalise(attrs)`. `Left` if Neovim
+---rejects the attributes; else `Right(name)`.
 ---@param name string
----@param attribute vim.api.keyset.highlight # Highlight attributes
----@return nil
-function hl.set_default(nsid, name, attribute)
-  attribute.default = true
-  return vim.api.nvim_set_hl(nsid, name, hl.normalise(attribute))
+---@param attrs vim.api.keyset.highlight
+---@return Either<string, string>
+function Hl.set(name, attrs)
+  return Either.map(F.const(name), Either.try(vim.api.nvim_set_hl, 0, name, Hl.normalise(attrs)))
 end
 
-local hex2decimal = {
-  ["0"] = 0,
-  ["1"] = 1,
-  ["2"] = 2,
-  ["3"] = 3,
-  ["4"] = 4,
-  ["5"] = 5,
-  ["6"] = 6,
-  ["7"] = 7,
-  ["8"] = 8,
-  ["9"] = 9,
-  ["a"] = 10,
-  ["b"] = 11,
-  ["c"] = 12,
-  ["d"] = 13,
-  ["e"] = 14,
-  ["f"] = 15,
-  ["A"] = 10,
-  ["B"] = 11,
-  ["C"] = 12,
-  ["D"] = 13,
-  ["E"] = 14,
-  ["F"] = 15,
-}
+---As `set`, but only if the group has no attributes yet (`:h :hi-default`). A colour scheme
+---can then change the group.
+---@param name string
+---@param attrs vim.api.keyset.highlight
+---@return Either<string, string>
+function Hl.set_default(name, attrs) return Hl.set(name, Map.insert("default", true, attrs)) end
 
----Convert hexadecimal to decimal.
----@param hex string
----@return integer dec
-local hex2dec = function(hex)
-  local digit = 1
-  local dec = 0
-  local lenhex = #hex
-  while digit <= #hex do
-    dec = dec + hex2decimal[string.sub(hex, digit, digit)] * 16 ^ (lenhex - digit)
-    digit = digit + 1
-  end
-  return dec
-end
-
----Convert decimal to hexadecimal.
----@param int integer
----@param n_digits integer? # Number of digits used for the hex code
----@return string hex
-local dec2hex = function(int, n_digits)
-  return not n_digits and string.format("%x", int) or string.format("%0" .. n_digits .. "x", int)
-end
-
----Convert hex to rgb.
----@param hex string # hex code
----@return integer[] rgb
-local hex2rgb = function(hex)
-  return {
-    hex2dec(string.sub(hex, 1, 2)),
-    hex2dec(string.sub(hex, 3, 4)),
-    hex2dec(string.sub(hex, 5, 6)),
-  }
-end
-
----Convert rgb to hex.
----@param rgb integer[]
----@return string
-local rgb2hex = function(rgb)
-  local hex = {
-    dec2hex(math.floor(rgb[1])),
-    dec2hex(math.floor(rgb[2])),
-    dec2hex(math.floor(rgb[3])),
-  }
-  hex = {
-    string.rep("0", 2 - #hex[1]) .. hex[1],
-    string.rep("0", 2 - #hex[2]) .. hex[2],
-    string.rep("0", 2 - #hex[3]) .. hex[3],
-  }
-  return table.concat(hex, "")
-end
-
----Blend two colors.
----@param c1 number|string|table
----@param c2 number|string|table
----@param alpha number?
----@return { hex: string, dec: integer, r: integer, g: integer, b: integer }
-function hl.cblend(c1, c2, alpha)
-  alpha = alpha or 0.5
-  c1 = type(c1) == "number" and dec2hex(c1, 6) or c1
-  c2 = type(c2) == "number" and dec2hex(c2, 6) or c2
-  local rgb1 = type(c1) == "string" and hex2rgb(c1:gsub("#", "", 1)) or c1
-  local rgb2 = type(c2) == "string" and hex2rgb(c2:gsub("#", "", 1)) or c2
-  local rgb_blended = {
-    alpha * rgb1[1] + (1 - alpha) * rgb2[1],
-    alpha * rgb1[2] + (1 - alpha) * rgb2[2],
-    alpha * rgb1[3] + (1 - alpha) * rgb2[3],
-  }
-  local hex = rgb2hex(rgb_blended)
-  return {
-    hex = "#" .. hex,
-    dec = hex2dec(hex),
-    r = math.floor(rgb_blended[1]),
-    g = math.floor(rgb_blended[2]),
-    b = math.floor(rgb_blended[3]),
-  }
-end
-
----Blend two highlight groups.
----@param h1 string|table
----@param h2 string|table
----@param alpha number?
----@return table
-function hl.blend(h1, h2, alpha)
-  h1 = type(h1) == "table" and h1 or hl.get(0, { name = h1, winhl_link = false })
-  h2 = type(h2) == "table" and h2 or hl.get(0, { name = h2, winhl_link = false })
-  local fg = h1.fg and h2.fg and hl.cblend(h1.fg, h2.fg, alpha).dec or h1.fg or h2.fg
-  local bg = h1.bg and h2.bg and hl.cblend(h1.bg, h2.bg, alpha).dec or h1.bg or h2.bg
-  return vim.tbl_deep_extend("force", h1, h2, { fg = fg, bg = bg })
-end
-
-return hl
+---@type GRIM.hl
+return F.immutable(Hl)

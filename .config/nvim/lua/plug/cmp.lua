@@ -2,6 +2,7 @@ return {
   "saghen/blink.cmp",
   version = "1.*",
   event = { "InsertEnter", "CmdlineEnter" },
+  cond = vim.g.vscode == nil,
   dependencies = {
     {
       "L3MON4D3/LuaSnip",
@@ -39,12 +40,7 @@ return {
     },
     completion = {
       ghost_text = { enabled = true },
-      documentation = {
-        auto_show = true,
-        window = {
-          border = GRIM.static.border,
-        },
-      },
+      documentation = { auto_show = true, window = { border = GRIM.static.border } },
       trigger = { show_on_keyword = false, show_on_trigger_character = false },
       accept = { dot_repeat = false, create_undo_point = false },
       menu = {
@@ -63,21 +59,15 @@ return {
       },
     },
     sources = {
-      default = {
-        "lsp",
-        "snippets",
-        "buffer",
-        "omni",
-        "path",
-      },
-      per_filetype = { org = { "orgmode" } },
-      providers = {
-        orgmode = {
-          name = "Orgmode",
-          module = "orgmode.org.autocompletion.blink",
-          fallbacks = { "buffer" },
-        },
-      },
+      default = { "lsp", "snippets", "buffer", "omni", "path" },
+      -- per_filetype = { org = { "orgmode" } },
+      -- providers = {
+      --   orgmode = {
+      --     name = "Orgmode",
+      --     module = "orgmode.org.autocompletion.blink",
+      --     fallbacks = { "buffer" },
+      --   },
+      -- },
     },
     snippets = { preset = "luasnip" },
     fuzzy = { implementation = "rust" },

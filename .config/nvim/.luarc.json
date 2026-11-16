@@ -1,31 +1,48 @@
 {
   "$schema": "https://raw.githubusercontent.com/sumneko/vscode-lua/master/setting/schema.json",
+  "completion": {
+    "enable": true,
+    "callSnippet": "Both",
+    "keywordSnippet": "Both",
+    "displayContext": 2
+  },
+  "diagnostics": { "globals": ["vim", "GRIM"] },
+  "hint": {
+    "enable": true,
+    "setType": true,
+    "arrayIndex": "Auto"
+  },
+  "typeFormat": { "config": { "format_line": "true" } },
+  "type": { "castNumberToInteger": true },
   "runtime": {
     "version": "LuaJIT",
-    "pathStrict": true,
     "path": [
       "?.lua",
       "?/init.lua",
       "?/lua/?.lua",
       "?/lua/?/init.lua",
       "lua/?.lua",
-      "lua/?/init.lua"
+      "lua/?/init.lua",
+      "/usr/share/luajit-2.1/?.lua",
+      "/usr/share/lua/5.4/?.lua",
+      "/usr/share/lua/5.4/?/init.lua",
+      "/usr/local/share/lua/5.4/?.lua",
+      "/usr/local/share/lua/5.4/?/init.lua",
+      "/usr/share/nvim",
+      "/usr/share/nvim/runtime"
     ]
   },
   "workspace": {
-    "maxPreload": 1600,
-    "preloadFileSize": 1000,
-    "ignoreDir": ["/.vscode"],
-    "checkThirdParty": false,
+    "checkThirdParty": "Disable",
+    "preloadFileSize": 512,
+    "maxPreload": 4096,
     "library": [
-      "/usr/share/nvim/runtime",
-      "/home/tib/.local/share/nvim/lazy",
-      "/home/tib/.config/nvim",
-      "$VIMRUNTIME",
-      "$XDG_DATA_HOME/nvim/lazy",
-      "$XDG_CONFIG_HOME/nvim"
+      "${env:VIMRUNTIME}",
+      "${env:VIMRUNTIME}/lua",
+      "${env:VIMRUNTIME}/lua/vim/lsp",
+      "${env:XDG_CONFIG_HOME}/nvim",
+      "${env:XDG_DATA_HOME}/nvim/lazy",
+      "${3rd}/luv/library"
     ]
-  },
-  "typeFormat": { "config": { "format_line": "true" } },
-  "type": { "castNumberToInteger": true }
+  }
 }

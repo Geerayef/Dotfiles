@@ -1,6 +1,8 @@
 return {
   "mfussenegger/nvim-dap",
-  ft = { "cpp", "c", "python", "rust" },
+  ft = { "cpp", "c", "python", "rust", "go" },
+  cond = vim.g.vscode == nil,
+  dependencies = { "leoluz/nvim-dap-go", ft = { "go" } },
   config = function()
     local dap = require("dap")
     local path_debugee = function()

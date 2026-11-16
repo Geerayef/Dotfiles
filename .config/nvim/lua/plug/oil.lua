@@ -1,5 +1,6 @@
 return {
   "stevearc/oil.nvim",
+  cond = vim.g.vscode == nil,
   opts = {
     default_file_explorer = true,
     columns = { "icon" },
@@ -9,7 +10,7 @@ return {
     skip_confirm_for_simple_edits = false,
     prompt_save_on_select_new_entry = true,
     cleanup_delay_ms = 2000,
-    lsp_file_methods = { timeout_ms = 1000, autosave_changes = true },
+    lsp_file_methods = { enabled = true, timeout_ms = 10000, autosave_changes = true },
     constrain_cursor = "name",
     use_default_keymaps = false,
     keymaps = {

@@ -1,11 +1,14 @@
---- ~ Components: Reader<E, Maybe<Fmt.t>> and their combinators ------------------------------ ~ ---
+--- ~ Component: readers of the environment, `Reader<E, Maybe<Fmt.t>>` ----------------------- ~ ---
 ---
----A component reads an immutable render environment `E` (a `GRIM.line.Env` extension) and
----yields `Just` a fragment or `Nothing` (absent ⇒ contributes neither text nor separator).
----Every combinator is pure; staging (allocation) happens at construction, not per render.
-
----@alias GRIM.line.Component.t<E> fun(env: E): Maybe<GRIM.line.Fmt.t>
-
+---A component reads an immutable render environment `E` (an extension of `GRIM.line.Env`). It
+---gives `Just` a fragment, or `Nothing`. An absent component adds no text and no separator. Each
+---combinator is pure. The combinators allocate when you make a component, not in each render
+---(staging).
+---
+---```lua
+---local cwd = C.text(function(env) return vim.fn.getcwd(env.winid) end)
+---C.cat(" ", { C.const(Fmt.raw("%f")), cwd })
+---```
 ---@class GRIM.line.Component
 local C = {}
 
@@ -13,38 +16,47 @@ local Either = require("grim.base.monad.either")
 local F = require("grim.base.func")
 local Fmt = require("grim.line.fmt")
 local Maybe = require("grim.base.monad.maybe")
-local Seq = require("grim.base.seq")
+local Notify = require("grim.notify")
+local Pred = require("grim.base.pred")
+
+-- Types -------------------------------------------------------------------------------------------
+
+---@alias GRIM.line.Component.t<E> fun(env: E): Maybe<GRIM.line.Fmt.t>
 
 -- Constructors ------------------------------------------------------------------------------------
 
----@param s string
----@return boolean
-local function nonempty(s) return s ~= "" end
+---Each value except the empty string. This is not `Pred.is_nonempty`: a result that is not a
+---string must stay, so that `C.guard` reports the component that gave it.
+---@type fun(x: unknown): boolean
+local is_not_empty = F.negate(Pred.is_empty)
 
----Constant fragment (the `Just` is allocated once).
+---A constant fragment. The `Just` is made one time.
 ---@param s GRIM.line.Fmt.t
----@return GRIM.line.Component.t<any>
+---@generic E
+---@return GRIM.line.Component.t<E>
 function C.const(s) return F.const(Maybe.just(s)) end
 
----Lift a text-producing reader; `""` ⇒ `Nothing`; the text is `%`-escaped.
+---Make a component from a reader that gives text. `""` gives `Nothing`. Each `%` of the text is
+---escaped.
 ---@generic E
 ---@param f fun(env: E): string
 ---@return GRIM.line.Component.t<E>
 function C.text(f)
-  return function(env) return Maybe.map(Fmt.text, Maybe.of_pred(nonempty, f(env))) end
+  return function(env) return Maybe.map(Fmt.text, Maybe.of_pred(is_not_empty, f(env))) end
 end
 
----Lift a trusted-format reader; `""` ⇒ `Nothing`; NOT escaped.
+---Make a component from a reader that gives a trusted format. `""` gives `Nothing`. The format
+---is not escaped.
 ---@generic E
 ---@param f fun(env: E): GRIM.line.Fmt.t
 ---@return GRIM.line.Component.t<E>
 function C.raw(f)
-  return function(env) return Maybe.of_pred(nonempty, f(env)) end
+  return function(env) return Maybe.of_pred(is_not_empty, f(env)) end
 end
 
--- Functor / Alternative ---------------------------------------------------------------------------
+-- Functor, Alternative ----------------------------------------------------------------------------
 
----Functor map over the fragment.
+---Apply `f` to the fragment of `c` (Haskell: `fmap`).
 ---@generic E
 ---@param f fun(s: GRIM.line.Fmt.t): GRIM.line.Fmt.t
 ---@param c GRIM.line.Component.t<E>
@@ -53,7 +65,7 @@ function C.map(f, c)
   return function(env) return Maybe.map(f, c(env)) end
 end
 
----Run `c` only where `p` holds (guard).
+---Run `c` only if `p(env)` is true. Else give `Nothing`.
 ---@generic E
 ---@param p fun(env: E): boolean
 ---@param c GRIM.line.Component.t<E>
@@ -65,36 +77,33 @@ function C.when(p, c)
   end
 end
 
----Alternative: the first `Just`, left to right; later components are NOT run.
+---Give the first `Just` of the components, from left to right (Haskell: `<|>`). The components
+---after it do not run.
 ---@generic E
 ---@param cs GRIM.line.Component.t<E>[]
 ---@return GRIM.line.Component.t<E>
 function C.alt(cs)
-  return function(env)
-    return Seq.fold_while(function(_, c)
-      local m = c(env)
-      return m, Maybe.is_just(m)
-    end, Maybe.nothing(), cs)
-  end
+  return function(env) return Maybe.first_with(F.apply, env, cs) end
 end
 
 -- Monoidal composition ----------------------------------------------------------------------------
 
----Present fragments joined by `joint` (Haskell `intercalate`); `Nothing` iff all are absent.
+---Join the present fragments with `joint` (Haskell: `intercalate`). Give `Nothing` only if all are
+---absent.
 ---@generic E
 ---@param joint GRIM.line.Fmt.t
 ---@param cs GRIM.line.Component.t<E>[]
 ---@return GRIM.line.Component.t<E>
 function C.cat(joint, cs)
   return function(env)
-    local parts = Maybe.map_maybes(function(c) return c(env) end, cs)
+    local parts = Maybe.map_maybes_with(F.apply, env, cs)
     if #parts == 0 then return Maybe.nothing() end
     return Maybe.just(table.concat(parts, joint))
   end
 end
 
----Width group `%-{min}.{max}(...%)`: always present (an empty group still pads to `min`).
----An unbounded group is the identity: `c` itself is returned.
+---Put `c` in the width group `%-{min}.{max}(...%)`. The result is always present: an empty group
+---still pads to `min`. For an unbounded group, return `c` itself.
 ---@generic E
 ---@param g GRIM.line.Fmt.Group
 ---@param c GRIM.line.Component.t<E>
@@ -107,49 +116,45 @@ end
 
 -- Robustness --------------------------------------------------------------------------------------
 
----@param x any
+---Return `true` for a correct result: a `Maybe`, with a string value if it is a `Just`.
+---@param m unknown
 ---@return boolean
-local function pstring(x) return type(x) == "string" end
+local function is_result(m) return Maybe.is_maybe(m) and Maybe.is_nothing_or(Pred.is_string, m) end
 
----A well-formed result: a `Maybe` whose payload, if any, is a string.
----@param m any
----@return boolean
-local function presult(m) return Maybe.is_maybe(m) and Maybe.is_nothing_or(pstring, m) end
-
+---Make the handler of a failure of the component `name`: show one warning, and give `Nothing`.
 ---@param name string
----@return fun(err: any): Maybe<GRIM.line.Fmt.t>
+---@return fun(err: unknown): Maybe<GRIM.line.Fmt.t>
 local function report(name)
   return function(err)
-    vim.schedule(
-      function()
-        vim.notify_once(
-          string.format("GRIM.line: component %q failed: %s", name, tostring(err)),
-          vim.log.levels.WARN
-        )
-      end
+    Notify.once_later(
+      "warn",
+      string.format("GRIM.line: component %q failed: %s", name, tostring(err))
     )
     return Maybe.nothing()
   end
 end
 
----Isolate a foreign/user component: an error, or a result other than `Maybe<string>`,
----becomes `Nothing` (reported once, asynchronously: rendering runs under textlock).
+---Isolate a component from outside (for example from the user). An error, or a result that is not
+---a `Maybe<string>`, gives `Nothing`. The failure is reported one time, on the next tick, because
+---a render runs under textlock.
 ---@generic E
 ---@param name string
 ---@param c GRIM.line.Component.t<E>
 ---@return GRIM.line.Component.t<E>
 function C.guard(name, c)
   local fail = report(name)
+  ---@param m unknown # The result of `c`.
+  ---@return Maybe<GRIM.line.Fmt.t>
   local function check(m)
-    if presult(m) then return m end
+    if is_result(m) then return m end
     return fail("result is not a Maybe<string>: " .. vim.inspect(m))
   end
-  return function(env) return Either.either(fail, check, Either.try(c, env)) end
+  return function(env) return Either.try_either(fail, check, c, env) end
 end
 
 -- Eliminator --------------------------------------------------------------------------------------
 
----Lower a component to its text (`""` when absent).
+---Return the text of a component, or `""` if it is absent.
 ---@generic E
 ---@param c GRIM.line.Component.t<E>
 ---@param env E

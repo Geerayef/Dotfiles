@@ -1,6 +1,7 @@
 return {
   "Olical/conjure",
-  ft = { "scheme", "commonlisp", "lua", "fennel", "python", "ocaml" },
+  ft = { "scheme", "commonlisp", "lua", "python" },
+  cond = vim.g.vscode == nil,
   init = function()
     vim.g["conjure#mapping#prefix"] = vim.g.mapleader
     vim.g["conjure#mapping#enable_defaults"] = false

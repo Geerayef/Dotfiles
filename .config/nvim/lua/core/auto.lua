@@ -16,7 +16,7 @@ autocmd("BufReadPre", {
   pattern = "*",
   callback = function(info)
     vim.b.bigfile = false
-    if GRIM.fs.file_large_p(info.buf) then
+    if GRIM.fs.is_large(info.buf) then
       vim.b.bigfile = true
       vim.opt_local.spell = false
       vim.opt_local.swapfile = false
@@ -65,9 +65,12 @@ autocmd({ "TabEnter", "BufEnter", "BufWinEnter" }, {
         return
       end
       vim.api.nvim_win_call(win, function()
-        local dir_from = vim.fn.getcwd(0)
-        local dir_to = GRIM.fs.root(info.file)
-        if dir_to ~= nil and dir_to ~= "" and dir_to ~= dir_from then pcall(vim.cmd.cd, dir_to) end
+        local Maybe = GRIM.base.monad.maybe
+        local cwd = vim.fn.getcwd(0)
+        Maybe.iter(
+          function(dir) pcall(vim.cmd.cd, dir) end,
+          Maybe.filter(function(dir) return dir ~= cwd end, GRIM.fs.root(info.file))
+        )
       end)
     end)
   end,
@@ -94,33 +97,11 @@ autocmd("FileType", {
   end,
 })
 
+--- ~ GRIM progress: the floats of LSP progress (the module gives its events as data)
+if vim.g.vscode == nil then GRIM.effect.subscribe("GRIM.progress", GRIM.progress.subscriptions) end
 
---- ~ LSP progress
-do
-  local _pg = augroup("GRIM.lsp_progress", { clear = true })
-  autocmd("LspProgress", {
-    desc = "Show LSP server progress in a floating window.",
-    group = _pg,
-    pattern = { "begin", "report", "end" },
-    callback = function(event) GRIM.progress.on_progress(event.data) end,
-  })
-  autocmd("LspDetach", {
-    desc = "Cleanup LSP progress state when a client detaches.",
-    group = _pg,
-    callback = function(event) GRIM.progress.on_lsp_detach(event.data) end,
-  })
-  autocmd({ "VimResized", "TermLeave" }, {
-    desc = "Reposition done LSP progress floats after terminal resize / fzf leave.",
-    group = _pg,
-    pattern = "*",
-    callback = function() GRIM.progress.on_resized() end,
-  })
-  autocmd("TabEnter", {
-    desc = "Re-render LSP progress floats in the entered tabpage.",
-    group = _pg,
-    callback = function() GRIM.progress.on_tab_enter() end,
-  })
-end
+--- ~ GRIM line: the events that its caches need (the modules give them as data)
+if vim.g.vscode == nil then GRIM.effect.subscribe("GRIM.line", GRIM.line.subscriptions) end
 
 --- ~ Apply custom UI highlights
 autocmd("ColorScheme", {
@@ -131,7 +112,14 @@ autocmd("ColorScheme", {
     local road = require("clrs.road")
     local rb, rp = road.base, road.palette
     local hl = vim.api.nvim_set_hl
-    if string.match(vim.g.theme, "mfd%-%a*") ~= nil then
+    if string.match(vim.g.theme, "^mfd") ~= nil then
+      -- UI
+      hl(0, "NormalFloat", { link = "Normal" })
+      hl(0, "FloatBorder", { link = "Normal" })
+      hl(0, "PmenuSel", { cterm = { bold = true }, bold = true, fg = rb.mintCream })
+      hl(0, "PmenuMatch", { cterm = { bold = true }, bold = true, fg = rb.lotusYellow })
+      hl(0, "CurSearch", { bg = rb.citron, fg = rb.dragonInk, bold = true })
+      hl(0, "CursorLineNr", { fg = rb.lotusYellow, bold = true })
       -- Syntax
       hl(0, "Function", { cterm = { bold = true }, bold = true, fg = rp.lotusYellow[500] })
       hl(0, "@function", { cterm = { bold = true }, bold = true, fg = rp.lotusYellow[500] })
@@ -151,15 +139,21 @@ autocmd("ColorScheme", {
       hl(0, "@method", { cterm = { bold = true }, bold = true, fg = rp.lotusYellow[500] })
       hl(0, "@method.call", { fg = rp.lotusYellow[500] })
       hl(0, "@lsp.type.method", { cterm = { bold = true }, bold = true, fg = rp.lotusYellow[500] })
+      -- Org
+      hl(0, "@org.agenda.scheduled", { fg = rb.citron })
+      hl(0, "@org.code", { link = "@string" })
+      hl(0, "@org.verbatim", { link = "@type" })
     end
-    if vim.g.theme == "kintsugi-flared" then hl(0, "FloatBorder", { fg = rp.mintCream[300] }) end
+    if string.match(vim.g.theme, "^kintsugi") ~= nil then
+      hl(0, "FloatBorder", { fg = rp.mintCream[300] })
+    end
     if vim.g.theme == "yugen" then
       -- UI
       hl(0, "Normal", { fg = rb.mintCream, bg = rb.dragonInk })
       hl(0, "NormalNC", { link = "Normal" })
       hl(0, "NormalFloat", { link = "Normal" })
       hl(0, "FloatBorder", { link = "Normal" })
-      hl(0, "Cursor", { fg = rb.dragonInk, bold = true })
+      hl(0, "Cursor", { fg = rb.dragonInk, bg = rb.lotusYellow, bold = true })
       hl(0, "CursorLine", { bg = rp.jet[200] })
       hl(0, "CursorLineNr", { fg = rb.lotusYellow, bold = true })
       hl(0, "SignColumn", { link = "Normal" })

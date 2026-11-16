@@ -1,9 +1,22 @@
 return {
   "ibhagwan/fzf-lua",
   cmd = "FzfLua",
+  cond = vim.g.vscode == nil,
+  init = function()
+    require("fzf-lua").register_ui_select(function(_, items)
+      local min_h, max_h = 0.4, 0.8
+      local h = (#items + 4) / vim.o.lines
+      if h < min_h then
+        h = min_h
+      elseif h > max_h then
+        h = max_h
+      end
+      return { winopts = { height = h, width = 0.8, row = 0.4 } }
+    end)
+  end,
   opts = {
     { "max-perf", "borderless-full" },
-    fzf_opts = { ["--layout"] = "reverse", ["--marker"] = false },
+    fzf_opts = { ["--layout"] = "reverse", ["--marker"] = false, ["--scheme"] = "default" },
     fzf_colors = true,
     hls = { border = "Normal", fzf = { border = "Normal" } },
     winopts = {

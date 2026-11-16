@@ -21,8 +21,11 @@ return {
             cmd = { "ccls" },
             args = { "--index=." },
             offset_encoding = "utf-32",
-            root_dir = GRIM.fs.root(vim.api.nvim_buf_get_name(0)),
-            on_attach = GRIM.lsp.attach,
+            root_dir = GRIM.base.monad.maybe.from_maybe(
+              nil,
+              GRIM.fs.root(vim.api.nvim_buf_get_name(0))
+            ),
+            on_attach = GRIM.lsp.on_attach(require("core.keys").LSP),
           },
         },
       }))

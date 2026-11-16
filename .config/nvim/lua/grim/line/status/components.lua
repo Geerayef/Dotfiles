@@ -2,52 +2,75 @@
 ---
 ---Every component is a `GRIM.line.Component.t<GRIM.line.status.Env>`: a pure reader of the
 ---render environment (editor state is read, never written). Option-free components are
----values; configurable ones are FACTORIES `fun(opts): Component` — each owns, decodes and
+---values; configurable ones are FACTORIES `fun(opts): Component` - each owns, decodes and
 ---defaults its options (pass `{}` for the defaults) and closes over them, so the render path
 ---never consults a configuration. Invalid options raise (caught and reported by `setup`).
-
 ---@class GRIM.line.status.Components
 local Components = {}
 
-local Async = require("grim.async")
+local Buf = require("grim.buf")
 local C = require("grim.line.component")
 local Cache = require("grim.line.cache")
 local D = require("grim.line.decode")
 local Either = require("grim.base.monad.either")
 local F = require("grim.base.func")
 local Fmt = require("grim.line.fmt")
-local Git = require("grim.git")
 local Maybe = require("grim.base.monad.maybe")
+local Pred = require("grim.base.pred")
+local Seq = require("grim.base.seq")
+local StatusGit = require("grim.line.status.git")
 local icon = require("grim.static").icon
+
+-- Types -------------------------------------------------------------------------------------------
 
 ---@alias GRIM.line.status.Component GRIM.line.Component.t<GRIM.line.status.Env>
 
+---@class GRIM.line.status.Components.SymbolOpts
+---@field symbol? string
+
+---@class GRIM.line.status.Components.FileOpts
+---@field modified? string # Modified symbol.
+---@field readonly? string # Read-only symbol.
+
+---@class GRIM.line.status.Components.GitOpts
+---@field branch? string
+---@field add? string
+---@field change? string
+---@field del? string
+
+---@class GRIM.line.status.Components.GitSymbols
+---@field branch string
+---@field add string
+---@field change string
+---@field del string
+
+---@class GRIM.line.status.Components.SepOpts
+---@field sep? string # Trailing separator.
+
+---@class GRIM.line.status.Components.HeadOpts
+---@field pad? integer # Leading spaces.
+---@field sep? string  # Separator after the padding.
+
+---@class GRIM.line.status.Components.TailOpts
+---@field pad? integer # Trailing spaces.
+
+-- Constants ---------------------------------------------------------------------------------------
+
+---Bounded: a pathological pattern/buffer cannot stall redraws beyond this many ms.
+local SEARCH = F.immutable({ maxcount = 0, timeout = 100 })
+
 -- Helpers -----------------------------------------------------------------------------------------
-
----@param s string
----@return boolean
-local function nonempty(s) return s ~= "" end
-
----@param n number
----@return boolean
-local function positive(n) return n > 0 end
-
----Buffer option via the API (no `vim.bo` proxy allocation on the hot path).
----@param bufid integer
----@param name string
----@return any
-local function bopt(bufid, name) return vim.api.nvim_get_option_value(name, { buf = bufid }) end
 
 ---@param name string
 ---@return fun(env: GRIM.line.status.Env): boolean
 local function buftype_is(name)
-  return function(env) return bopt(env.bufid, "buftype") == name end
+  return function(env) return Buf.option(env.bufid, "buftype") == name end
 end
 
 ---@param name string
 ---@return fun(env: GRIM.line.status.Env): boolean
 local function flag(name)
-  return function(env) return bopt(env.bufid, name) end
+  return function(env) return Buf.option(env.bufid, name) end
 end
 
 ---Staged suffix: `s .. " " .. sep`.
@@ -58,13 +81,8 @@ local function separated(sep)
   return function(s) return s .. suffix end
 end
 
----Decode `opts` for the factory `name`.
----@generic T
----@param name string
----@param d GRIM.line.Decode.t<T>
----@param opts any
----@return T
-local function options(name, d, opts) return D.expect(d, "status.components." .. name, opts) end
+---Decode `opts` for the factory `name` (see `D.options`).
+local options = D.options("status.components")
 
 ---@type GRIM.line.Decode.t<string>
 local sep_d = D.default(icon.ui.separator_statusline, D.string)
@@ -74,12 +92,9 @@ local sep_d = D.default(icon.ui.separator_statusline, D.string)
 ---`%t`, or `Oil: <cwd>` in Oil buffers.
 ---@type GRIM.line.status.Component
 Components.name = C.raw(function(env)
-  if bopt(env.bufid, "filetype") == "oil" then return Fmt.text("Oil: " .. vim.fn.getcwd()) end
+  if Buf.option(env.bufid, "filetype") == "oil" then return Fmt.text("Oil: " .. vim.fn.getcwd()) end
   return "%t"
 end)
-
----@class GRIM.line.status.Components.SymbolOpts
----@field symbol? string
 
 ---Shown iff the buffer is modified.
 ---@param opts GRIM.line.status.Components.SymbolOpts
@@ -97,18 +112,19 @@ function Components.readonly(opts)
   return C.when(flag("readonly"), C.const(Fmt.text(o.symbol)))
 end
 
----Bounded: a pathological pattern/buffer cannot stall redraws beyond this many ms.
-local SEARCH = { maxcount = 0, timeout = 100 }
-
 ---@param info { current: integer, total: integer, incomplete: integer }
 ---@return GRIM.line.Fmt.t
 local function search_format(info)
-  return string.format(info.incomplete == 1 and "[%d/>%d]" or "[%d/%d]", info.current, info.total)
+  return string.format(
+    F.bool("[%d/%d]", "[%d/>%d]", info.incomplete == 1),
+    info.current,
+    info.total
+  )
 end
 
 ---@param info table
 ---@return boolean
-local function pcount(info) return type(info.current) == "number" and type(info.total) == "number" end
+local function is_count(info) return Pred.is_number(info.current) and Pred.is_number(info.total) end
 
 ---`[current/total]` while 'hlsearch' is active. `searchcount()` raises on an invalid pattern
 ---and yields `{}` without one: both ⇒ `Nothing`.
@@ -118,7 +134,7 @@ Components.search = C.when(
   function()
     return Maybe.map(
       search_format,
-      Maybe.filter(pcount, Either.to_maybe(Either.try(vim.fn.searchcount, SEARCH)))
+      Maybe.filter(is_count, Either.to_maybe(Either.try(vim.fn.searchcount, SEARCH)))
     )
   end
 )
@@ -131,11 +147,7 @@ Components.help = C.when(buftype_is("help"), C.const(Fmt.raw("%h")))
 ---@type GRIM.line.status.Component
 Components.qlist = C.when(buftype_is("quickfix"), C.const(Fmt.raw("%q")))
 
----@class GRIM.line.status.Components.FileOpts
----@field modified? string # Modified symbol.
----@field readonly? string # Read-only symbol.
-
----name, modified, search, readonly, help, qlist — space-separated, absent parts collapse.
+---name, modified, search, readonly, help, qlist - space-separated, absent parts collapse.
 ---@param opts GRIM.line.status.Components.FileOpts
 ---@return GRIM.line.status.Component
 function Components.file(opts)
@@ -162,189 +174,49 @@ end
 ---@type GRIM.line.status.Component
 Components.macro = C.text(function()
   local reg = vim.fn.reg_recording()
-  return reg ~= "" and ("recording @" .. reg .. " ") or ""
+  if Pred.is_empty(reg) then return "" end
+  return "recording @" .. reg .. " "
 end)
 
 -- Git ---------------------------------------------------------------------------------------------
 
----@class GRIM.line.status.Components.GitOpts
----@field branch? string
----@field add? string
----@field change? string
----@field del? string
-
----@class GRIM.line.status.Components.GitSymbols
----@field branch string
----@field add string
----@field change string
----@field del string
-
----`symbol .. n` iff `n` is a positive count.
+---`symbol .. n` if `n` is positive.
 ---@param symbol string
----@param n any
+---@param n integer
 ---@return Maybe<GRIM.line.Fmt.t>
 local function stat(symbol, n)
-  return Maybe.map(
-    function(k) return Fmt.text(symbol .. k) end,
-    Maybe.filter(
-      positive,
-      Maybe.filter(function(x) return type(x) == "number" end, Maybe.of_nil(n))
-    )
-  )
+  if not Pred.is_positive(n) then return Maybe.nothing() end
+  return Maybe.just(Fmt.text(symbol .. n))
 end
 
----Pure renderer: `  <+a> <~c> <-r> <branch-icon> <head>` (absent parts collapse).
+---Render a Git state: `  <+a> <~c> <-r> <branch-icon> <head>` (absent parts collapse).
+---@param v GRIM.line.status.Git.View
 ---@param sym GRIM.line.status.Components.GitSymbols
----@param added any
----@param changed any
----@param removed any
----@param head Maybe<string>
 ---@return GRIM.line.Fmt.t
-local function git_format(sym, added, changed, removed, head)
+local function git_format(v, sym)
   return table.concat(
     Maybe.cat_maybes({
       Maybe.just(" "),
-      stat(sym.add, added),
-      stat(sym.change, changed),
-      stat(sym.del, removed),
+      stat(sym.add, v.added),
+      stat(sym.change, v.changed),
+      stat(sym.del, v.removed),
       Maybe.just(Fmt.text(sym.branch)),
-      Maybe.map(Fmt.text, Maybe.filter(nonempty, head)),
+      Maybe.map(Fmt.text, Maybe.of_pred(Pred.is_nonempty, v.head)),
     }),
     " "
   )
 end
 
----gitsigns: buffer-local, already computed by the plugin — no process is spawned.
+---The component that renders the Git state that `source` gives.
+---@param source fun(bufid: integer): Maybe<GRIM.line.status.Git.View>
 ---@param sym GRIM.line.status.Components.GitSymbols
 ---@return GRIM.line.status.Component
-local function gitsigns(sym)
-  return function(env)
-    return Maybe.map(function(d)
-      local h = Maybe.filter(function(x) return type(x) == "string" end, Maybe.of_nil(d.head))
-      return git_format(sym, d.added, d.changed, d.removed, h)
-    end, Maybe.of_nil(vim.b[env.bufid].gitsigns_status_dict))
-  end
+local function git_from(source, sym)
+  return function(env) return Maybe.map_with(git_format, sym, source(env.bufid)) end
 end
 
--- Builtin fallback: gitsigns' semantics, recomputed by `grim.git` ---------------------------------
-
----What the probe knows about a buffer's file.
----@class GRIM.line.status.Components.GitProbe
----@field head string        # HEAD label (see `GRIM.git.label`).
----@field base Maybe<string> # Index blob; `Nothing` iff the file is untracked.
-
----Probe the repository containing `path`; `Left` outside one.
----@async
----@param path string
----@return Either<string, GRIM.line.status.Components.GitProbe>
-local function probe(path)
-  local dir, name = vim.fs.dirname(path), vim.fs.basename(path)
-  return Either.map(
-    function(head) return { head = head, base = Either.to_maybe(Git.show_index(dir, name)) } end,
-    Git.head(dir)
-  )
-end
-
----Shared by every `git` component: one asynchronous probe (two `git` processes) per buffer,
----re-run on the listed events; the stale value is served meanwhile (never blocks a redraw).
----@type fun(bufid: integer): Maybe<GRIM.line.status.Components.GitProbe>
-local probe_of = Cache.async_per_buf(
-  "status.git",
-  { "BufEnter", "BufWritePost", "FocusGained", "DirChanged", "ShellCmdPost" },
-  Maybe.nothing(),
-  function(bufid, resolve)
-    local path = vim.api.nvim_buf_get_name(bufid)
-    if path == "" then return resolve(Maybe.nothing()) end
-    Async.run(
-      function() return probe(path) end,
-      function(r) resolve(Either.to_maybe(Either.join(r))) end
-    )
-  end,
-  "redrawstatus"
-)
-
----Byte-order marks by `'fileencoding'` (gitsigns' `BOM_TABLE`).
-local BOM = {
-  ["utf-8"] = "\239\187\191",
-  ["utf-16le"] = "\255\254",
-  ["utf-16"] = "\254\255",
-  ["utf-16be"] = "\254\255",
-  ["utf-32le"] = "\255\254\0\0",
-  ["utf-32"] = "\255\254\0\0",
-  ["utf-32be"] = "\0\0\254\255",
-  ["utf-7"] = "\43\47\118",
-  ["utf-1"] = "\247\84\76",
-}
-
----The buffer as it would be written (`'fileformat'`, `'endofline'`, `'bomb'`): the text
----gitsigns diffs against the index.
----@param bufid integer
----@return string
-local function buffer_text(bufid)
-  local nl = bopt(bufid, "fileformat") == "dos" and "\r\n" or "\n"
-  local bom = bopt(bufid, "bomb") and BOM[bopt(bufid, "fileencoding")] or ""
-  return bom
-    .. table.concat(vim.api.nvim_buf_get_lines(bufid, 0, -1, false), nl)
-    .. (bopt(bufid, "endofline") and nl or "")
-end
-
----gitsigns' `max_file_length`: it does not attach to longer buffers (no counts).
-local MAX_LINES = 40000
-
----@type GRIM.git.Stat
-local NO_CHANGES = F.immutable({ added = 0, changed = 0, removed = 0 })
-
----Version of everything `buffer_text` and the diff read besides the lines' content: text
----edits bump `changedtick`, but option changes (`:set noeol`, `'diffopt'`) do not.
----@param bufid integer
----@return string # Interned: compared by `rawequal`.
-local function version(bufid)
-  return table.concat({
-    vim.api.nvim_buf_get_changedtick(bufid),
-    bopt(bufid, "fileformat"),
-    tostring(bopt(bufid, "endofline")),
-    tostring(bopt(bufid, "bomb")),
-    bopt(bufid, "fileencoding"),
-    vim.o.diffopt,
-  }, "|")
-end
-
----gitsigns' `update_debounce` (ms).
-local THROTTLE = 100
-
----Live-buffer diff statistic against the index blob, recomputed iff the buffer's `version`
----or the blob changed — at most once per `THROTTLE` while typing (a stale count is served in
----between, then a trailing redraw). In-process and synchronous; bounded by `MAX_LINES`.
----@type fun(bufid: integer, version: string, base: string): GRIM.git.Stat
-local stat_of = Cache.last_per_buf(
-  "status.git.stat",
-  THROTTLE,
-  "redrawstatus",
-  function(bufid, _, base)
-    return Git.diffstat(base, buffer_text(bufid), Git.diff_opts(vim.o.diffopt))
-  end
-)
-
----@param bufid integer
----@param base string
----@return GRIM.git.Stat
-local function live_stat(bufid, base)
-  if vim.api.nvim_buf_line_count(bufid) > MAX_LINES then return NO_CHANGES end
-  return stat_of(bufid, version(bufid), base)
-end
-
----@param sym GRIM.line.status.Components.GitSymbols
----@return GRIM.line.status.Component
-local function builtin(sym)
-  return function(env)
-    return Maybe.map(function(p)
-      local s = Maybe.maybe(NO_CHANGES, function(base) return live_stat(env.bufid, base) end, p.base)
-      return git_format(sym, s.added, s.changed, s.removed, Maybe.just(p.head))
-    end, probe_of(env.bufid))
-  end
-end
-
----Diff stat and branch: gitsigns if attached, else the builtin equivalent (`grim.git`).
+---Diff statistic and branch: from gitsigns if it is attached, else from `grim.git` (see
+---`grim.line.status.git`).
 ---@param opts GRIM.line.status.Components.GitOpts
 ---@return GRIM.line.status.Component
 function Components.git(opts)
@@ -358,13 +230,21 @@ function Components.git(opts)
     }),
     opts
   )
-  return C.alt({ gitsigns(sym), builtin(sym) })
+  return C.alt({ git_from(StatusGit.gitsigns, sym), git_from(StatusGit.builtin, sym) })
 end
 
 -- Diagnostics & Org -------------------------------------------------------------------------------
 
----@class GRIM.line.status.Components.SepOpts
----@field sep? string # Trailing separator.
+---`vim.diagnostic.status(bufid)`, kept for each buffer until its diagnostics change.
+---
+---The call is expensive (it copies all diagnostics of the buffer), but its result changes only
+---when `DiagnosticChanged` fires for the buffer. Limit: a change of `vim.diagnostic.config()`
+---shows after the next change of the diagnostics of the buffer.
+---@type GRIM.line.Cache.Memo<string>
+local diagnostic_status = Cache.memo("status.diagnostics", {
+  events = { "DiagnosticChanged" },
+  compute = function(bufid) return vim.diagnostic.status(bufid) end,
+})
 
 ---`vim.diagnostic.status()`, then the separator.
 ---@param opts GRIM.line.status.Components.SepOpts
@@ -373,17 +253,14 @@ function Components.diagnostics(opts)
   local o = options("diagnostics", D.record({ sep = sep_d }), opts)
   return C.map(
     separated(o.sep),
-    function(env) return Maybe.of_pred(nonempty, vim.diagnostic.status(env.bufid)) end
+    function(env) return Maybe.of_pred(Pred.is_nonempty, diagnostic_status.get(env.bufid)) end
   )
 end
 
 ---@param org table
 ---@return Maybe<string>
 local function clock_status(org)
-  return Maybe.filter(
-    function(s) return type(s) == "string" and s ~= "" end,
-    Either.to_maybe(Either.try(org.clock_status))
-  )
+  return Maybe.filter(Pred.is_nonempty, Either.to_maybe(Either.try(org.clock_status)))
 end
 
 ---org-lsp clock (iff org-lsp is loaded), then the separator.
@@ -399,10 +276,6 @@ end
 
 -- Padding -----------------------------------------------------------------------------------------
 
----@class GRIM.line.status.Components.HeadOpts
----@field pad? integer # Leading spaces.
----@field sep? string  # Separator after the padding.
-
 ---Leading padding and separator (constant: staged once).
 ---@param opts GRIM.line.status.Components.HeadOpts
 ---@return GRIM.line.status.Component
@@ -411,9 +284,6 @@ function Components.head(opts)
   return C.const(Fmt.pad(" ", o.pad) .. Fmt.text(o.sep) .. " ")
 end
 
----@class GRIM.line.status.Components.TailOpts
----@field pad? integer # Trailing spaces.
-
 ---Trailing padding (constant: staged once).
 ---@param opts GRIM.line.status.Components.TailOpts
 ---@return GRIM.line.status.Component
@@ -421,6 +291,13 @@ function Components.tail(opts)
   local o = options("tail", D.record({ pad = D.default(4, D.int) }), opts)
   return C.const(Fmt.pad(" ", o.pad))
 end
+
+-- Subscriptions -----------------------------------------------------------------------------------
+
+---The autocmd events of the caches of this module and of `grim.line.status.git`, as data. The owner of the
+---configuration installs them (`core.auto`: `GRIM.effect.subscribe("GRIM.line", ...)`).
+---@type GRIM.effect.Sub[]
+Components.subscriptions = Seq.join({ StatusGit.subscriptions, diagnostic_status.subscriptions })
 
 ---@type GRIM.line.status.Components
 return F.immutable(Components)

@@ -1,27 +1,36 @@
---- ~ Format algebra: pure builders of 'statusline' format fragments ------------------------- ~ ---
+--- ~ Fmt: pure builders of 'statusline' fragments ------------------------------------------- ~ ---
 ---
----A `GRIM.line.Fmt.t` is a 'statusline'-format fragment whose literal text is `%`-escaped.
----Invariant: foreign text enters through `Fmt.text`; only trusted format items (`%t`, `%h`, ...)
----enter through `Fmt.raw`. (LuaLS treats `Fmt.t <: string` structurally: documentation only.)
-
----@class GRIM.line.Fmt.t: string
-
----Width/justification of a `%(...%)` item group (`:h stl-%(`).
----@class GRIM.line.Fmt.Group
----@field ljust boolean # Left-justify within `min`.
----@field min integer   # Minimum width; `0` = none. Clamped to `[0, 50]`.
----@field max integer   # Maximum width; `0` = none.
-
+---A `GRIM.line.Fmt.t` is a fragment of a 'statusline' format, in which each `%` of the literal
+---text is escaped. Invariant: text from outside (a file name, a message) goes in through
+---`Fmt.text` only. Only trusted format items (`%t`, `%h`, ...) go in through `Fmt.raw`. (For LuaLS,
+---`Fmt.t` is a subtype of `string` by structure only: the type is documentation.)
+---
+---```lua
+---Fmt.hl("Comment") .. Fmt.text("100% done") -- "%#Comment#100%% done"
+---```
 ---@class GRIM.line.Fmt
 local Fmt = {}
 
 local F = require("grim.base.func")
+local Pred = require("grim.base.pred")
 
----Upper bound of a group's minimum width.
+-- Types -------------------------------------------------------------------------------------------
+
+---@class GRIM.line.Fmt.t: string
+
+---The width and the justification of an item group `%(...%)` (`:h stl-%(`).
+---@class GRIM.line.Fmt.Group
+---@field ljust boolean # Justify to the left within `min`.
+---@field min integer   # The minimum width; `0` is none. It is limited to `[0, 50]`.
+---@field max integer   # The maximum width; `0` is none.
+
+-- Constants ---------------------------------------------------------------------------------------
+
+---The largest minimum width of a group.
 local MIN_WIDTH_MAX = 50
 
----Literal text: `%` escaped so it never parses as a format item. Fast path: a plain
----`find` (no pattern machinery) skips `gsub` for the common `%`-free string.
+---Make literal text: each `%` is escaped, so it is never a format item. Most strings have no `%`:
+---for them a plain `find` (without patterns) skips `gsub`.
 ---@param s string
 ---@return GRIM.line.Fmt.t
 function Fmt.text(s)
@@ -29,36 +38,40 @@ function Fmt.text(s)
   return (string.gsub(s, "%%", "%%%%"))
 end
 
----Trusted format fragment (no escaping): use only for format items you author.
+---Make a trusted fragment, without escapes. Use it only for format items that you write.
 ---@param s string
 ---@return GRIM.line.Fmt.t
 function Fmt.raw(s) return s end
 
----Highlight switch: `%#name#`.
+---Change the highlight to the group `name`: `%#name#`.
 ---@param name string
 ---@return GRIM.line.Fmt.t
 function Fmt.hl(name) return "%#" .. name .. "#" end
 
----`char` repeated `n` times; a non-positive `n` yields a single `char`.
+---Return `char` `n` times. If `n` is not positive, return one `char`.
 ---@param char string
 ---@param n integer
 ---@return GRIM.line.Fmt.t
-function Fmt.pad(char, n) return n > 0 and string.rep(char, n) or char end
+function Fmt.pad(char, n)
+  if n > 0 then return string.rep(char, n) end
+  return char
+end
 
----Separation point between alignment sections (`:h stl-%=`).
+---The point between two alignment sections (`:h stl-%=`).
 ---@type GRIM.line.Fmt.t
 Fmt.align = "%="
 
----Truncation point when the line is too long.
+---The point where a line that is too long is truncated (`%<`).
 ---@type GRIM.line.Fmt.t
 Fmt.trunc = "%<"
 
----The group imposing no width: `Fmt.group(Fmt.unbounded)` is the identity.
+---The group without a width: `Fmt.group(Fmt.unbounded)` is the identity.
 ---@type GRIM.line.Fmt.Group
 Fmt.unbounded = F.immutable({ ljust = false, min = 0, max = 0 })
 
+---The width part of the opening item of `g`.
 ---@param g GRIM.line.Fmt.Group
----@return string # e.g. `"32"`, `".8"`, `"16.24"`, `""`.
+---@return string # For example `"32"`, `".8"`, `"16.24"` or `""`.
 local function width(g)
   local min = math.min(math.max(g.min, 0), MIN_WIDTH_MAX)
   local max = math.max(g.max, 0)
@@ -68,14 +81,15 @@ local function width(g)
   return ""
 end
 
----Staged group wrapper: the opening item is computed ONCE, so wrapping at render time
----costs one concatenation; a group without width or justification is the identity.
+---Make a function that puts a fragment in the group `g`. The opening item is computed one time,
+---here: each render then costs one concatenation. A group without a width or a justification
+---gives the identity.
 ---@param g GRIM.line.Fmt.Group
 ---@return fun(s: GRIM.line.Fmt.t): GRIM.line.Fmt.t
 function Fmt.group(g)
   local w = width(g)
-  if w == "" and not g.ljust then return F.id end
-  local open = "%" .. (g.ljust and "-" or "") .. w .. "("
+  if Pred.is_empty(w) and not g.ljust then return F.id end
+  local open = "%" .. F.bool("", "-", g.ljust) .. w .. "("
   return function(s) return open .. s .. "%)" end
 end
 

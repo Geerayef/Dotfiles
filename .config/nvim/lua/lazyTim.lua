@@ -17,11 +17,7 @@ require("lazy").setup({
   dev = { path = "~/dev" },
   checker = { enabled = false },
   change_detection = { notify = false },
-  ui = {
-    title = " Lazy ",
-    border = GRIM.static.border,
-    size = { width = 0.75, height = 0.75 },
-  },
+  ui = { title = " Lazy ", border = GRIM.static.border, size = { width = 0.75, height = 0.75 } },
   performance = {
     rtp = {
       disabled_plugins = {

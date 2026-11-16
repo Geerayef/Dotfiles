@@ -1,14 +1,21 @@
 return {
   { "tpope/vim-fugitive", cmd = { "G", "Git" } },
-  { "rbong/vim-flog", cmd = "Flog", dependencies = "tpope/vim-fugitive" },
+  {
+    "rbong/vim-flog",
+    cmd = "Flog",
+    cond = vim.g.vscode == nil,
+    dependencies = "tpope/vim-fugitive",
+  },
   {
     "lewis6991/gitsigns.nvim",
     event = "VeryLazy",
-    opts = { preview_config = { border = GRIM.static.border } },
+    cond = vim.g.vscode == nil,
+    opts = { numhl = false, preview_config = { border = GRIM.static.border } },
   },
   {
     "NeogitOrg/neogit",
     cmd = "Neogit",
+    cond = vim.g.vscode == nil,
     opts = {
       graph_style = "unicode",
       kind = "replace",
@@ -30,6 +37,7 @@ return {
       "DiffviewRefresh",
       "DiffviewFileHistory",
     },
+    cond = vim.g.vscode == nil,
     opts = {
       show_help_hints = true,
       view = { file_history = { layout = "diff1_plain" } },

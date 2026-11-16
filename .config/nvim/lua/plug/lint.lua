@@ -1,6 +1,7 @@
 return {
   "mfussenegger/nvim-lint",
   event = "BufWritePost",
+  cond = vim.g.vscode == nil,
   opts = {
     events = "BufWritePost",
     linters = {},
@@ -12,31 +13,27 @@ return {
       rust = { "clippy" },
       go = { "revive" },
       lua = { "luacheck" },
-      sh = { "shellcheck" },
       fish = { "fish" },
+      sh = { "shellcheck" },
       bash = { "shellcheck" },
       markdown = { "markdownlint-cli2" },
+      yaml = { "yamllint" },
       json = { "biomejs" },
       jsonc = { "biomejs" },
+      html = { "biomejs" },
       javascript = { "biomejs" },
+      javascriptreact = { "biomejs" },
       typescript = { "biomejs" },
-      yaml = { "yamllint" },
+      typescriptreact = { "biomejs" },
+      css = { "biomejs" },
+      scss = { "biomejs" },
     },
   },
   config = function(_, opts)
     local M = {}
     local lint = require("lint")
-    lint.linters.shellcheck.args = {
-      "-x",
-      "-a",
-      "-s bash",
-      "-P $SCRIPTDIR:$PATH",
-    }
-    lint.linters.biomejs.args = {
-      "lint",
-      "--config-path",
-      vim.fn.expand("$XDG_CONFIG_HOME") .. "/biome/",
-    }
+    lint.linters.shellcheck.args = { "-x", "-a", "-s bash", "-P $SCRIPTDIR:$PATH" }
+    -- lint.linters.biomejs.args = { "lint", "--config-path", vim.fn.expand("$XDG_CONFIG_HOME") .. "/biome/", }
     for name, linter in pairs(opts.linters) do
       if type(linter) == "table" and type(lint.linters[name]) == "table" then
         lint.linters[name] = vim.tbl_deep_extend("force", lint.linters[name], linter)
