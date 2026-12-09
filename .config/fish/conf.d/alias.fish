@@ -24,11 +24,11 @@ abbr -a ts tree-sitter
 
 # ~ Git
 
-alias dtfls="/usr/bin/git --git-dir=$HOME/Dotfiles/ --work-tree=$HOME"
-alias dtflsu="dtfls add .config/{fish,bash,zsh,starship,alacritty,wezterm,foot,kitty,tmux,hypr,nvim,vim,emacs,neovide,moxide,mdt,glow,tofi,firefoxcss,nnn,bat,btop,mako,fontconfig,vimiumc,zathura,zed,ruff}/ .local/bin/ .zshenv .gitignore"
-alias dtflsa="dtfls add"
-alias dtflss="dtfls status"
-alias dtflsc="dtfls commit -m"
+alias dt="/usr/bin/git --git-dir=$HOME/Dotfiles/ --work-tree=$HOME"
+alias dtu="dt add .config/{fish,bash,zsh,starship,alacritty,wezterm,foot,kitty,tmux,hypr,nvim,vim,emacs,neovide,moxide,mdt,glow,tofi,firefoxcss,nnn,bat,btop,mako,fontconfig,vimiumc,zathura,zed,ruff}/ .local/bin/ .zshenv .gitignore"
+alias dta="dt add"
+alias dts="dt status"
+alias dtc="dt commit -m"
 abbr -a gs "git status"
 abbr -a ga "git add"
 abbr -a ga. "git add ."
