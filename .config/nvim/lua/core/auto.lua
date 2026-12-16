@@ -45,7 +45,7 @@ autocmd("TextYankPost", {
   desc = "Highlight yanked text.",
   group = augroup("YankHighlight", { clear = true }),
   pattern = "*",
-  callback = function() vim.hl.on_yank({ higroup = "CursorLineNr" }) end,
+  callback = function() vim.hl.hl_op({ higroup = "CursorLineNr" }) end,
 })
 
 --- ~ Auto cd

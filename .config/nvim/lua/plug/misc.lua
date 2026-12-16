@@ -5,7 +5,7 @@ return {
   { "tpope/vim-repeat", event = "CursorHold" },
   { "tpope/vim-surround", event = "CursorHold" },
   { "lewis6991/fileline.nvim" },
-  { "windwp/nvim-autopairs", event = "BufModifiedSet", opts = true },
+  { "windwp/nvim-autopairs", event = "InsertEnter", opts = true },
   { "numToStr/Comment.nvim", event = "CursorHold", opts = true },
   { "phelipetls/jsonpath.nvim", ft = "json", opts = true },
   {

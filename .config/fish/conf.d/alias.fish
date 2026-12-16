@@ -25,7 +25,6 @@ abbr -a ts tree-sitter
 # ~ Git
 
 alias dt="/usr/bin/git --git-dir=$HOME/Dotfiles/ --work-tree=$HOME"
-alias dtu="dt add .config/{fish,bash,zsh,starship,alacritty,wezterm,foot,kitty,tmux,hypr,nvim,vim,emacs,neovide,moxide,mdt,glow,tofi,firefoxcss,nnn,bat,btop,mako,fontconfig,vimiumc,zathura,zed,ruff}/ .local/bin/ .zshenv .gitignore"
 alias dta="dt add"
 alias dts="dt status"
 alias dtc="dt commit -m"

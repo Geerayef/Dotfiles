@@ -54,7 +54,7 @@ o.showmode = false
 o.showmatch = true
 o.switchbuf = "usetab,uselast,useopen"
 o.signcolumn = "yes"
-o.colorcolumn = { 80 }
+o.colorcolumn = "80"
 o.ruler = false
 o.pumblend = 0
 o.pumborder = "single"
@@ -92,10 +92,10 @@ if vim.g.vscode == nil then
         verbose = "pager",
         wildlist = "cmd",
       },
-      cmd = { height = 0.5 },
-      dialog = { height = 0.5 },
-      msg = { height = 0.4, width = 0.5, timeout = 5000 },
-      pager = { height = 1 },
+      -- cmd = { height = 0.5 },
+      -- dialog = { height = 0.5 },
+      -- msg = { height = 0.4, width = 0.5, timeout = 5000 },
+      -- pager = { height = 1 },
     },
   })
 end
